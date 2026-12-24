@@ -24,7 +24,7 @@ class SettingsMigrationTests(unittest.TestCase):
                 with patch.dict(NS, settings_file=str(new), settings_paths=lambda _: (new, [old]), read_settings=read_settings):
                     result = app.load_settings()
                 self.assertEqual(next(iter(result)), 'QuarmPlus Version')
-                self.assertEqual(result['QuarmPlus Version'], 'v1.2')
+                self.assertEqual(result['QuarmPlus Version'], 'v1.3')
                 self.assertNotIn('version', result)
                 self.assertEqual(result['zeal_dir'], content['zeal_dir'])
                 self.assertEqual(result['ui_versions'], content['ui_versions'])
@@ -42,4 +42,4 @@ class SettingsMigrationTests(unittest.TestCase):
             with patch.dict(NS, settings_file=str(new), settings_paths=lambda _: (new, [old]), read_settings=read_settings):
                 result = app.load_settings()
             self.assertEqual(result['zeal_dir'], 'E:/Current')
-            self.assertEqual(result['QuarmPlus Version'], 'v1.2')
+            self.assertEqual(result['QuarmPlus Version'], 'v1.3')

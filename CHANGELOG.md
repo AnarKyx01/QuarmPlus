@@ -1,5 +1,40 @@
 # Changelog
 
+## v1.3 — December 24, 2026
+
+- Development builds may display revision numbers; the public release displays v1.3.
+- Hash-lock the build-tool bootstrap to pip 26.3.1.
+- Explicit UTF-8 source reads in test discovery.
+- Share recent public GitHub release metadata across restarts; short-lived cached data is distinguished in update-check status. Do not use expired metadata to assert update currency.
+- Honor primary and secondary rate-limit reset/retry headers across release requests and restarts, display the local reset time, and keep local operations available.
+- Remove duplicate initial release checks and keep verified local version records when online checks fail.
+- Simplify blocked-operation warnings to list only actual running blockers.
+- Rename the missing PQ Companion button to Download PQ Companion and open its latest release page in the browser instead of copying a URL.
+- Defer UI selection, per-character switching, layout preservation improvements and avoidable UI re-downloads to v1.3.1; R5 UI behavior is unchanged.
+
+- Replace the ASCII artwork with original four-headed dragon artwork on a plus-shaped rock and a separate “Maintained by AnarKy” caption.
+- QuarmPlus version dropdown, yellow newer-version button, blue installed-version button, orange older-version button.
+- Opt-in hash-verified self-updates and explicit downgrade confirmation, pre-install startup test, EXE backup, 60-second GUI-startup confirmation, and automatic rollback/relaunch on failed startup. Older releases use a limited process-survival check. Never touch game files or directory settings during replacement.
+- Bundle PNG artwork and produce an EXE checksum sidecar during the Windows build.
+- Expand sidebar controls to use existing space and replace clipped version arrows with fixed-width drawn indicators.
+- Add direct Zeal EQW.dll and EQGame.dll release links.
+- Default Utilities to collapsed when no saved preference exists.
+- Keep the sidebar at the top when content fits; only allow scrolling when its contents overflow.
+- Include a local-only Windows updater QA helper for successful replacement and intentional startup failure, plus sidebar regression tests.
+- QA revision 3: correct update notices on a clean or partially configured installation; missing addons and unknown versions are not updates.
+- Use ordered release comparisons for Zeal, QuarmTool, and KaichoFX (including numbered/lettered effect packs); retain separate Zeal beta channels and QuarmPlus self-update checks.
+- Distinguish install/update/unknown states on addon buttons, require actual executable files for manual addons, and discard stale KaichoFX release results on failed refreshes.
+- Add offline regression coverage for all addon buttons and update-list states.
+- Add drawn, keyboard-accessible circled information controls to all six addon rows; show the summary in place of the dragon artwork with a Back button. Widen the sidebar to retain label space.
+- QA revision 4: balance the window-edge and scrollbar-side gutters for all sidebar sections while preserving the revision-3 control widths.
+- QA revision 5: standardize addon, directory and UI status colors through one shared palette, including correct beta-channel/downgrade and unknown states.
+- Draw circular blue information/globe faces on black canvases, with circular hover/focus effects and unchanged keyboard/mouse hit targets.
+- Collapse Links by default (retain explicitly saved expansion settings); display a permanent Color Key below Links.
+- Equalize the visible gaps between addon buttons, circular information controls and globes.
+- Display a separate official Zeal release advisory and actual installed AnarKy beta number without switching beta channels.
+- Block game-file installs/updates/configuration edits and patcher launch while any EQ client or patcher is running; recheck immediately before install writes. QuarmTool has its own running-process guard. Never terminate user processes.
+- R5/R6 Windows QA completed by the maintainer; the final rebuild must pass Windows smoke tests and audit before publication.
+
 ## v1.2 — December 23, 2026
 
 - Discover, validate and cache published Zeal fingerprint manifests for standard and internal private variants.

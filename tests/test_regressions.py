@@ -13,19 +13,20 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlparse, parse_qs
 import zipfile
 import requests
 from packaging import version
 import quarmplus_support as support
 import quarmplus_beta as beta
+import quarmplus_self_update as self_update
 
 ROOT = Path(__file__).parents[1]
-TREE = ast.parse((ROOT / 'QuarmPlus.py').read_text())
+TREE = ast.parse((ROOT / 'QuarmPlus.py').read_text(encoding='utf-8'))
 CLASS = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == 'ModernLoadingScreen')
 CLASS.bases = [ast.Name(id='object', ctx=ast.Load())]
-NS = dict(vars(support), fetch_beta_catalog=beta.fetch_beta_catalog, newest_catalog=beta.newest_catalog, read_beta_json=beta.read_json, validate_manifest=beta.validate_manifest, read_release_manifest=beta.read_release_manifest, exact_beta_asset=beta.exact_asset, beta_tag_key=beta.beta_tag_key, BETA_MANIFEST=beta.MANIFEST_NAME, BETA_CACHE=beta.CACHE_NAME, MAX_MANIFEST=beta.MAX_MANIFEST, MAX_CACHE=beta.MAX_CACHE, ANARKY_PRIVATE_PREFIX='Anarky Beta (Private): ', os=os, sys=sys, shutil=shutil, json=json, requests=requests,
+NS = dict(vars(support), psutil=SimpleNamespace(process_iter=lambda attrs: []), self_update=self_update, fetch_beta_catalog=beta.fetch_beta_catalog, newest_catalog=beta.newest_catalog, read_beta_json=beta.read_json, validate_manifest=beta.validate_manifest, read_release_manifest=beta.read_release_manifest, exact_beta_asset=beta.exact_asset, beta_tag_key=beta.beta_tag_key, BETA_MANIFEST=beta.MANIFEST_NAME, BETA_CACHE=beta.CACHE_NAME, MAX_MANIFEST=beta.MAX_MANIFEST, MAX_CACHE=beta.MAX_CACHE, ANARKY_PRIVATE_PREFIX='Anarky Beta (Private): ', os=os, sys=sys, shutil=shutil, json=json, requests=requests,
           time=time, re=__import__('re'), datetime=datetime, version=version,
           urlparse=urlparse, parse_qs=parse_qs, tempfile=tempfile,
           APP_VERSION=next(n.value.value for n in TREE.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'APP_VERSION' for t in n.targets)), QUARMPLUS_REPO='AnarKyx01/QuarmPlus', ANARKY_ZEAL_REPO='AnarKyx01/Zeal', ANARKY_BETA_PREFIX='Anarky Beta: ', CACHE_DURATION=3600, settings_file='settings.json')
@@ -323,6 +324,122 @@ class Tests(unittest.TestCase):
         with py7zr.SevenZipFile(archive,'w') as z:z.writeall(source,'UI')
         destination=support.extract_archive(archive,self.root/'extracted')
         self.assertEqual((destination/'UI/EQUI.xml').read_text(),'<ui/>')
+
+    @staticmethod
+    def processes(*names):
+        return [SimpleNamespace(info={'name': name}) for name in names]
+
+    def test_running_warning_lists_only_actual_blockers(self):
+        warning = Mock()
+        with patch.dict(NS, psutil=SimpleNamespace(process_iter=Mock(return_value=self.processes('EQGAME.EXE', 'eqgame.exe', 'explorer.exe'))),
+                        messagebox=SimpleNamespace(showwarning=warning)):
+            with self.assertRaises(RuntimeError):
+                self.app._require_game_files_idle()
+        title, text = warning.call_args.args
+        self.assertEqual(title, 'Operation blocked')
+        self.assertEqual(text.count('EverQuest (eqgame.exe)'), 1)
+        self.assertNotIn('Quarm Patcher', text)
+        self.assertNotIn('explorer.exe', text)
+        self.assertIn('No installation changes were made', text)
+
+    def test_pq_companion_download_opens_release_page_without_copying(self):
+        browser = Mock(return_value=True)
+        self.app.clipboard_clear = Mock()
+        self.app.clipboard_append = Mock()
+        with patch.dict(NS, webbrowser=SimpleNamespace(open_new_tab=browser)):
+            self.app.install_pqcompanion()
+        browser.assert_called_once_with('https://github.com/jasonsoprovich/pq-companion/releases/latest')
+        self.app.clipboard_clear.assert_not_called()
+        self.app.clipboard_append.assert_not_called()
+
+    def test_running_game_blocks_all_game_installers_before_download(self):
+        a = self.app
+        a.custom_uis['Custom'] = {'type': 'direct_zip', 'url': 'https://example.invalid/ui.zip', 'folder': 'Custom'}
+        operations = [(a.update_zeal, ()), (a.install_quarm_patcher, ()),
+                      (a.install_kaichofx, ()), (a.install_ui_files_for_update, ('NillipussUI_1080p',)),
+                      (a.install_custom_ui, ('Custom',))]
+        warning, fetch, download = Mock(), Mock(), Mock()
+        a._download_asset = download
+        with patch.dict(NS, psutil=SimpleNamespace(process_iter=Mock(return_value=self.processes('EQGAME.EXE', 'eqgame.exe', None))),
+                        messagebox=SimpleNamespace(showwarning=warning), fetch_release=fetch):
+            for operation, args in operations:
+                with self.subTest(operation=operation.__name__):
+                    operation(*args)
+                    self.assertIn('eqgame.exe', warning.call_args.args[1])
+                    self.assertFalse(a._operation_busy)
+        self.assertEqual(warning.call_count, len(operations))
+        fetch.assert_not_called()
+        download.assert_not_called()
+        self.assertEqual((self.game/'zeal.asi').read_bytes(), b'old')
+        self.assertEqual(a.ui_versions, {})
+
+    def test_running_game_during_download_cancels_before_files_are_replaced(self):
+        self.remote(self.release(tag='v1.5.2'), self.archive({'zeal.asi': b'new'}))
+        scan = Mock(side_effect=[self.processes('explorer.exe'), self.processes('eqgame.exe')])
+        warning = Mock()
+        with patch.dict(NS, psutil=SimpleNamespace(process_iter=scan), messagebox=SimpleNamespace(showwarning=warning)):
+            self.app.update_zeal()
+        self.assertEqual(scan.call_count, 2)
+        warning.assert_called_once()
+        self.assertEqual((self.game/'zeal.asi').read_bytes(), b'old')
+        self.assertNotIn('Zeal', self.app.ui_versions)
+        self.assertFalse(list(self.game.glob('quarmplus-transaction-*')))
+
+    def test_game_can_be_closed_and_install_retried(self):
+        self.remote(self.release(tag='v1.5.2'), self.archive({'zeal.asi': b'new'}))
+        scan = Mock(side_effect=[self.processes('eqgame.exe'), self.processes('explorer.exe'), []])
+        warning = Mock()
+        with patch.dict(NS, psutil=SimpleNamespace(process_iter=scan), messagebox=SimpleNamespace(showwarning=warning)):
+            self.app.update_zeal()
+            self.app.update_zeal()
+        warning.assert_called_once()
+        self.assertEqual((self.game/'zeal.asi').read_bytes(), b'new')
+        self.assertEqual(self.app.ui_versions['Zeal']['raw'], 'v1.5.2')
+
+    def test_patcher_and_wrapper_are_game_file_blockers(self):
+        for name in ('EQW.exe', 'EverQuest.exe', 'EQEmuPatcher.exe'):
+            with self.subTest(name=name):
+                with patch.dict(NS, psutil=SimpleNamespace(process_iter=Mock(return_value=self.processes(name))),
+                                messagebox=SimpleNamespace(showwarning=Mock())):
+                    with self.assertRaisesRegex(RuntimeError, name.casefold().replace('.', r'\.')):
+                        self.app._require_game_files_idle()
+
+    def test_quarmtool_has_its_own_process_guard(self):
+        warning, fetch = Mock(), Mock()
+        scan = Mock(return_value=self.processes('QuarmTool.EXE'))
+        with patch.dict(NS, psutil=SimpleNamespace(process_iter=scan), messagebox=SimpleNamespace(showwarning=warning), fetch_release=fetch):
+            self.app.update_quarmtool()
+            fetch.assert_not_called()
+            warning.assert_called_once()
+        self.assertNotIn('QuarmTool', self.app.ui_versions)
+        self.remote(self.release(tag='v1.1.8.1'), self.archive({'QuarmTool.exe': b'new'}))
+        with patch.dict(NS, psutil=SimpleNamespace(process_iter=Mock(return_value=self.processes('eqgame.exe')))):
+            self.app.update_quarmtool()
+        self.assertEqual(self.app.ui_versions['QuarmTool']['raw'], 'v1.1.8.1')
+
+    def test_process_enumeration_failure_cancels_without_download(self):
+        warning, fetch = Mock(), Mock()
+        with patch.dict(NS, psutil=SimpleNamespace(process_iter=Mock(side_effect=OSError('scan failed'))),
+                        messagebox=SimpleNamespace(showwarning=warning), fetch_release=fetch):
+            self.app.update_zeal()
+        warning.assert_called_once()
+        self.assertIn('Unable to verify', warning.call_args.args[1])
+        fetch.assert_not_called()
+        self.assertEqual((self.game/'zeal.asi').read_bytes(), b'old')
+
+    def test_game_running_blocks_config_and_patcher_launch(self):
+        a = self.app
+        ini = self.game/'eqclient.ini'
+        ini.write_text('[Defaults]\nLog=FALSE\n')
+        (self.game/'eqemupatcher.exe').touch()
+        popen, warning = Mock(), Mock()
+        with patch.dict(NS, psutil=SimpleNamespace(process_iter=Mock(return_value=self.processes('eqgame.exe'))),
+                        messagebox=SimpleNamespace(showwarning=warning), subprocess=SimpleNamespace(Popen=popen)):
+            a.apply_wasd_shortcuts()
+            a.run_quarm_patcher()
+        self.assertEqual(warning.call_count, 2)
+        popen.assert_not_called()
+        self.assertEqual(ini.read_text(), '[Defaults]\nLog=FALSE\n')
 
     def test_busy_guard_rejects_second_operation(self):
         self.app._operation_busy=True

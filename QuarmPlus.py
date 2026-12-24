@@ -4,6 +4,11 @@ import subprocess
 import shutil
 import webbrowser
 from quarmplus_instance import enforce_single_instance
+import quarmplus_self_update as self_update
+
+# The copied updater worker must bypass the GUI and single-instance lock.
+if __name__ == "__main__" and "--apply-self-update" in sys.argv:
+    raise SystemExit(self_update.worker_main())
 
 # Acquire before settings, dependency dialogs, or any addon/game operations.
 if __name__ == "__main__" and "--self-test" not in sys.argv:
@@ -67,24 +72,32 @@ from quarmplus_support import (
     canonical_release_tag, select_zip_asset, select_asset, fetch_release,
     install_release_zip, install_files, extract_archive, unwrap_single_directory,
     file_map, valid_folder, contained_path, data_directory, settings_paths, atomic_write,
-    load_settings as read_settings, normalized_version, release_is_newer,
+    load_settings as read_settings, normalized_version, release_is_newer, release_version_key,
     SafeConfigParser, update_ini, ini_text, ini_bytes, write_log, exclusive_operation,
     file_sha256, zeal_archive_sha256, zeal_binary_record,
 )
 
+from quarmplus_github import GitHubReleaseClient
+
 # Build-time startup check: validate bundled imports and metadata without a GUI
 # or creating settings, logs, or changing game files.
 if __name__ == '__main__' and '--self-test' in sys.argv:
+    art = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent)) / 'quarmplus_art.png'
+    if not art.is_file(): raise SystemExit(1)
     raise SystemExit(0)
 
 settings_file = str(settings_paths(__file__)[0])
-APP_VERSION = "v1.2"
+APP_VERSION = "v1.3"
+APP_REVISION = None  # Set to a revision number for development builds.
+DISPLAY_VERSION = f"{APP_VERSION} (R{APP_REVISION})" if APP_REVISION else APP_VERSION
+requests = GitHubReleaseClient(requests, data_directory() / "github-release-cache.json")
 QUARMPLUS_REPO = "AnarKyx01/QuarmPlus"
 ANARKY_ZEAL_REPO = "AnarKyx01/Zeal"
 ANARKY_BETA_PREFIX = "Anarky Beta: "
 ANARKY_PRIVATE_PREFIX = "Anarky Beta (Private): "
-CACHE_DURATION = 3600
+CACHE_DURATION = 300
 ICON_FILE = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "quarmplus.ico")
+ART_FILE = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "quarmplus_art.png")
 
 # Set Windows taskbar icon to use QuarmPlus identity instead of default Python
 try:
@@ -309,7 +322,9 @@ class AdvancedConfiguratorWindow(tk.Toplevel):
                 for race in races:
                     for gender in ['Male','Female']: changes[('Defaults', 'UseLuclin' + race + gender)] = enabled
                 changes[('Defaults','UseLuclinElementals')] = enabled
-            if changes: update_ini(self.eqclient_path, changes)
+            if changes:
+                self.parent._require_game_files_idle()
+                update_ini(self.eqclient_path, changes)
             self.parent.log_message('Configuration saved.' if changes else 'No settings changed.', 'green')
             self.destroy()
         except Exception as error:
@@ -338,7 +353,7 @@ class ModernLoadingScreen(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title(f"QuarmPlus {APP_VERSION}")
+        self.title(f"QuarmPlus {DISPLAY_VERSION}")
         self.configure(bg="black")
         self.geometry("820x820")
         self.resizable(False, False)
@@ -360,6 +375,8 @@ class ModernLoadingScreen(tk.Tk):
         self.selected_zeal_version = tk.StringVar(value="Latest")
         self.selected_quarmtool_version = tk.StringVar(value="Latest")
         self.quarmplus_version_var = tk.StringVar(value="Unknown")
+        self.quarmplus_releases = []
+        self.selected_quarmplus_version = tk.StringVar(value=APP_VERSION)
         self.latest_full = "Unknown"
 
         self.settings = self.load_settings()
@@ -373,27 +390,32 @@ class ModernLoadingScreen(tk.Tk):
         self.custom_uis = self.settings.get("custom_uis", {})
         self.section_frames = {}
 
-        # Layout
-        self.main_frame = tk.Frame(self, bg="black", padx=20, pady=10)
+        # Layout: balance the visible left edge-to-button and
+        # button-to-scrollbar gutters, including the outer window padding.
+        outer_pad, sidebar_width, canvas_width, self.sidebar_section_padding = self.sidebar_layout()
+        self.main_frame = tk.Frame(self, bg="black", padx=outer_pad, pady=10)
         self.main_frame.pack(expand=True, fill="both")
 
         # Scrollable left panel
-        lo = tk.Frame(self.main_frame, bg="black", width=270)
+        lo = tk.Frame(self.main_frame, bg="black", width=sidebar_width)
         lo.pack(side=tk.LEFT, padx=(0, 10), fill=tk.Y)
         lo.pack_propagate(False)
-        self.left_canvas = tk.Canvas(lo, bg="black", highlightthickness=0, width=255)
+        self.left_canvas = tk.Canvas(lo, bg="black", highlightthickness=0, width=canvas_width)
         style = ttk.Style()
         style.theme_use('default')
         style.configure("Dark.Vertical.TScrollbar", background="#222222", troughcolor="black", bordercolor="black", arrowcolor="#555555", darkcolor="black", lightcolor="black")
         style.map("Dark.Vertical.TScrollbar", background=[('active', '#444444')])
         sb = ttk.Scrollbar(lo, orient="vertical", command=self.left_canvas.yview, style="Dark.Vertical.TScrollbar")
         self.left_frame = tk.Frame(self.left_canvas, bg="black")
-        self.left_frame.bind("<Configure>", lambda e: self.left_canvas.configure(scrollregion=self.left_canvas.bbox("all")))
-        self.left_canvas.create_window((0, 0), window=self.left_frame, anchor="nw")
+        self.left_frame.bind("<Configure>", self.sync_sidebar_scroll)
+        self.left_window = self.left_canvas.create_window((0, 0), window=self.left_frame, anchor="nw")
+        # The child frame otherwise keeps its natural width, leaving unused
+        # horizontal space between the button column and scrollbar.
+        self.left_canvas.bind("<Configure>", self.resize_sidebar)
         self.left_canvas.configure(yscrollcommand=sb.set)
         self.left_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self.left_canvas.bind("<Enter>", lambda e: self.bind_all("<MouseWheel>", lambda ev: self.left_canvas.yview_scroll(int(-1 * (ev.delta / 120)), "units")))
+        self.left_canvas.bind("<Enter>", lambda e: self.bind_all("<MouseWheel>", self.scroll_sidebar))
         self.left_canvas.bind("<Leave>", lambda e: self.unbind_all("<MouseWheel>"))
 
         self.right_frame = tk.Frame(self.main_frame, bg="black")
@@ -403,42 +425,26 @@ class ModernLoadingScreen(tk.Tk):
 
         self.create_sections()
 
-        ascii_art = '''                                                           
-                         $$$$$&&&&&&                        
-                       $$$X:::xxx$&&&                       
-               $$$$$.......:::xxxxxxxxxxx&&&&               
-          $$$$$.....:::;&&&&&&&&&&&&&xxxxxxxx&&&&&          
-     $$$$$......:;&&&&&&xXXXXX$$$$$$$&&&&Xxxxxxxxx&&&&&     
-     $$....:&&&&&&$X;;XXxxxxxxxxxxXX$$$$$&&&&&&&$xxxx&&     
-     $$.:::;&&&xxxxxxxxxXXXXXXXXXxxxxXXXX$$$$&&&$xxxx&&     
-     $$.:X&&$$$....;xXXXX$$$$$$&&&&XxxxxXXXXX&&&&&&xx&&     
-     $$::X&&xXx..XXXXx$$........:;;&&XXxxxxxX$$$&&&xx&&     
-     $$::X&&xxxXXxXX$$....:;;;.....;;&&XXxxxx$$$&&&xx&&     
-     $$::X&&xxX..x$$....;;x&&&&&:....xx&&&XXx$$$&&&xx&&     
-     $$::X&&xxXxxX$$..:;&&&&&&&&&&X..xx&&&$xX$$$&&&xx&&     
-     $$::X&&xxxXXX$$..;;&&&xxxXX&&X..xx&&&$XX$$$&&&xx&&     
-     $$::X&&xxxxXX$$..;;&&&xXxxx&&X..xx&&&$Xx$$$&&&xx&&     
-     $$::X&&xxXxxX$$..;;&&&xxXxx&&X..xx&&&$Xx$$$&&&xx&&     
-     $$::X&&xxxXXX$$..;;&&&XxxXx&&X..xx&&&$Xx$$$&&&xx&&     
-     $$::X&&XXXxxX$$..;;&&&xx$$$$&X..xx&&&$XX$$$&&&xx&&     
-     $$::X&&$XxXX$$..:;&&&x$$xxxx;::xx&&&$XX$&&&&$xx&&     
-       &:::&XxxXX$$$...;&&&X&$.....xx$$&&&$$$$$$&&xx&       
-        &&:;&&&xx$&$::..&$$&&&:::....&&&&&$$$&&&$x&&        
-         &:;&&&xxXX$&&....:$$$&&;....;;$&&$x$$$$$&$&        
-         &::;$&&XxxX&&;;......;;xXx....;;$$$$$$$X&&&        
-          &&:;;&&xxxx$&&:;;xxxxxxxXXx.;xX$$X.$$$$$$&&       
-          &&XX::&&&XxXx$&&&&&&&&&&&&&;;X;.$$$$...$$$&&&     
-             &&:;&&&xxxXXXXXXX$$$$$$$&&$:.$X.......$&&&&&   
-               &xx;x&&&&xxXXXx$$$$$$$&&$:.$X.......$&&&&&   
-               &&&;;;;;&&&&xXX$$&&&&&&&$$$$$$$...&&&&&&     
-                  &&;;;;;;x&&&&&&&xxxxX&&&$$$$$$$&&&&&&     
-                    &&&;;;;XXX$$$$xx&&& $&&&&&&&&&&&&       
-                       &&&;;;;xxx$&&&       &&&&&&&         
-                       &&&&&&&&&&&&&&                  
+        # The home content establishes the hero area's natural size. The
+        # information panel overlays it without moving launcher/status controls.
+        self.hero_frame = tk.Frame(self.center_frame, bg="black")
+        self.hero_frame.pack(fill=tk.X)
+        self.hero_home = tk.Frame(self.hero_frame, bg="black")
+        self.hero_home.pack(fill=tk.X)
+        self.hero_info = tk.Frame(self.hero_frame, bg="black")
+        self.active_addon_info = None
 
-                  You're in our world now.
-                                                            '''
-        tk.Label(self.center_frame, text=ascii_art, font=('Courier New', 8), fg="lightgray", bg="black", justify=tk.LEFT).pack()
+        # Native Tk PNG rendering; keep the original artwork bundled and retain
+        # a reference to the displayed PhotoImage for the life of the window.
+        try:
+            original = tk.PhotoImage(file=ART_FILE)
+            factor = max(1, (original.width()+389)//390, (original.height()+479)//480)
+            self.launcher_art = original.subsample(factor, factor)
+            tk.Label(self.hero_home, image=self.launcher_art, bg="black", borderwidth=0).pack(pady=(4, 0))
+        except (OSError, tk.TclError):
+            tk.Label(self.hero_home, text="QuarmPlus", fg="white", bg="black", font=("Segoe UI", 28, "bold")).pack(pady=205)
+        tk.Label(self.hero_home, text=f"QuarmPlus {DISPLAY_VERSION}", fg="white", bg="black", font=("Segoe UI", 14, "bold")).pack()
+        tk.Label(self.hero_home, text="Maintained by AnarKy", fg="#BBBBBB", bg="black", font=("Segoe UI", 10)).pack(pady=(0, 12))
         self.logger_label = tk.Label(self.center_frame, text="Initializing QuarmPlus...", fg="white", bg="black", font=("Segoe UI", 10), wraplength=420, justify="left")
         self.logger_label.pack()
         if getattr(self, "_settings_notice", None): self.log_message(self._settings_notice, "yellow")
@@ -457,6 +463,57 @@ class ModernLoadingScreen(tk.Tk):
         tk.Button(uf, text="Check for Updates", command=self.check_and_install_updates, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE").pack(side=tk.LEFT, padx=5)
 
         self.center_window_with_padding()
+        health_context = self_update.take_health_context()
+        if health_context and getattr(sys, "frozen", False):
+            self.after(0, lambda: self.confirm_update_startup(health_context))
+        else:
+            self.after(100, self.perform_initial_setup)
+        if getattr(sys, "frozen", False):
+            self.after(2000, lambda: self_update.cleanup_completed(sys.executable))
+            self.after(10000, lambda: self_update.cleanup_completed(sys.executable))
+            self.after(65000, lambda: self_update.cleanup_completed(sys.executable))
+
+    @staticmethod
+    def sidebar_layout():
+        # The left gutter includes the main frame's 20px padding, while
+        # the right gutter is contained entirely inside the canvas.
+        # Grow the sidebar by that same amount so the buttons do not shrink.
+        outer_pad = 20
+        section_pad = 5
+        return (outer_pad, 294 + outer_pad, 279 + outer_pad,
+                (section_pad, outer_pad + section_pad))
+
+    def resize_sidebar(self, event):
+        self.left_canvas.itemconfigure(self.left_window, width=event.width)
+        self.sync_sidebar_scroll()
+
+    def sync_sidebar_scroll(self, event=None):
+        # A scrollregion smaller than the viewport permits Tk to position
+        # the short content at the bottom, leaving a blank gap at the top.
+        canvas = self.left_canvas
+        width = max(1, canvas.winfo_width())
+        height = max(1, canvas.winfo_height())
+        content_height = self.left_frame.winfo_height()
+        canvas.configure(scrollregion=(0, 0, width, max(height, content_height)))
+        if content_height <= height:
+            canvas.yview_moveto(0)
+
+    def scroll_sidebar(self, event):
+        if self.left_frame.winfo_height() > self.left_canvas.winfo_height():
+            self.left_canvas.yview_scroll(int(-event.delta / 120), "units")
+        return "break"
+
+    def confirm_update_startup(self, context):
+        # Confirm the actual mapped GUI on its event loop, before synchronous
+        # network checks (offline or slow GitHub is not a failed installation).
+        if not self.winfo_viewable():
+            self.after(50, lambda: self.confirm_update_startup(context))
+            return
+        try:
+            self_update.acknowledge_startup(sys.executable, *context)
+        except (OSError, ValueError) as error:
+            self.log_message(f'Update startup confirmation failed: {error}', 'red')
+            return
         self.after(100, self.perform_initial_setup)
 
     def on_closing(self):
@@ -508,7 +565,7 @@ class ModernLoadingScreen(tk.Tk):
 
     # -- Startup --
     def perform_initial_setup(self):
-        self.initialize_ui_versions(); self.initial_version_check(); self.check_for_updates_on_start()
+        self.initialize_ui_versions(); self.check_for_updates_on_start()
         self.update_zeal_button(); self.update_quarmtool_button(); self.update_quarmplus_button(); self.update_patcher_button(); self.update_kaichofx_button(); self.update_pqcompanion_button(); self.update_dir_buttons(); self.update_ui_selection()
 
     def initialize_ui_versions(self):
@@ -561,12 +618,12 @@ class ModernLoadingScreen(tk.Tk):
 
     def select_default_zeal(self):
         record = self.ui_versions.get('Zeal', {})
-        if record.get('repo') == ANARKY_ZEAL_REPO:
+        if self.is_zeal_installed() and record.get('repo') == ANARKY_ZEAL_REPO:
             if record.get('variant') == 'private':
                 # Internal builds cannot be installed from public GitHub.
-                self.selected_zeal_version.set(ANARKY_PRIVATE_PREFIX + record.get('raw', 'Unknown'))
+                self.selected_zeal_version.set(ANARKY_PRIVATE_PREFIX + (record.get('raw') or 'Unknown'))
             else:
-                tag = record.get('raw', 'Unknown')
+                tag = record.get('raw') or 'Unknown'
                 if self.anarky_beta_tag:
                     try:
                         if beta_tag_key(self.anarky_beta_tag) >= beta_tag_key(tag):
@@ -574,7 +631,7 @@ class ModernLoadingScreen(tk.Tk):
                     except ValueError:
                         tag = self.anarky_beta_tag
                 self.selected_zeal_version.set(ANARKY_BETA_PREFIX + tag)
-        elif not self.selected_zeal_version.get().startswith(ANARKY_BETA_PREFIX):
+        elif not self.is_zeal_installed() or not self.selected_zeal_version.get().startswith(ANARKY_BETA_PREFIX):
             self.selected_zeal_version.set(self.latest_full)
 
     def initial_version_check(self):
@@ -598,50 +655,63 @@ class ModernLoadingScreen(tk.Tk):
         for key, repo, name, installed in [
             ('zeal_versions', 'CoastalRedwood/Zeal', 'Zeal', self.is_zeal_installed()),
             ('quarmtool_versions', 'EJWellman/QuarmTool', 'QuarmTool', self.is_quarmtool_installed())]:
+            # Fetch install choices even on a clean machine, but only compare
+            # versions when the corresponding local addon actually exists.
             self.version_cache.pop(key, None)
             value = self.get_cached_version(key, lambda repo=repo: self.fetch_versions(repo))
             tags = value['full'] if name == 'Zeal' else value
+            latest = tags[0] if tags else 'Unknown'
             if name == 'Zeal':
-                self.zeal_versions = tags; self.latest_full = tags[0] if tags else 'Unknown'
-                self.refresh_zeal_binary_version(tags[0] if tags else None)
-            else: self.quarmtool_versions = tags
-            if tags:
-                if name == 'Zeal' and installed and self.ui_versions.get(name, {}).get('detection') == 'unknown':
-                    self.check_errors.append('Zeal is installed, but its binary version could not be verified.')
-                elif name == 'Zeal' and self.ui_versions.get(name, {}).get('repo') == ANARKY_ZEAL_REPO:
-                    pass  # Compare beta releases independently below.
-                elif not installed or release_is_newer(tags[0], self.ui_versions.get(name, {})):
-                    updates.append(name)
-                if name == 'Zeal': self.select_default_zeal()
-                else: self.selected_quarmtool_version.set(tags[0])
-            elif not installed: updates.append(name)
+                self.zeal_versions = tags
+                self.latest_full = latest
+                if installed:
+                    self.refresh_zeal_binary_version(latest if tags else None)
+                    self.select_default_zeal()
+                else:
+                    self.selected_zeal_version.set(latest)
+            else:
+                self.quarmtool_versions = tags
+                self.selected_quarmtool_version.set(latest)
+            if not installed:
+                continue
+            record = self.ui_versions.get(name, {})
+            if name == 'Zeal' and record.get('repo') == ANARKY_ZEAL_REPO:
+                continue  # Compare beta releases independently below.
+            if release_is_newer(latest, record):
+                updates.append(name)
         zeal_record = self.ui_versions.get('Zeal', {})
-        if self.is_zeal_installed() and zeal_record.get('repo') == ANARKY_ZEAL_REPO:
+        if (self.is_zeal_installed() and zeal_record.get('repo') == ANARKY_ZEAL_REPO
+                and zeal_record.get('detection') != 'unknown'):
             self.select_default_zeal()
-            if zeal_record.get('variant') == 'private':
-                latest = self.anarky_private_tag
-                try:
-                    if latest and beta_tag_key(latest) > beta_tag_key(zeal_record['raw']):
-                        updates.append('Anarky Beta (Private) — newer internal build; install manually')
-                except ValueError:
-                    pass
-            elif self.anarky_beta_tag:
-                try:
-                    if beta_tag_key(self.anarky_beta_tag) > beta_tag_key(zeal_record['raw']):
-                        updates.append('Anarky Beta')
-                except ValueError:
-                    if self.anarky_beta_tag != zeal_record.get('raw'):
-                        updates.append('Anarky Beta')
+            private = zeal_record.get('variant') == 'private'
+            latest = self.anarky_private_tag if private else self.anarky_beta_tag
+            try:
+                if latest and beta_tag_key(latest) > beta_tag_key(zeal_record.get('raw')):
+                    updates.append('Anarky Beta (Private) — newer internal build; install manually'
+                                   if private else 'Anarky Beta')
+            except ValueError:
+                pass  # Unknown or malformed local tags are not updates.
         try:
-            release = fetch_release(requests, QUARMPLUS_REPO)
-            self.quarmplus_version_var.set(release['tag_name'])
-        except Exception as e: self.check_errors.append(str(e))
+            self.refresh_quarmplus_versions()
+            if self.quarmplus_releases:
+                latest = self.quarmplus_releases[0]
+                if latest['key'] > self_update.version_key(APP_VERSION):
+                    if latest['asset']:
+                        updates.append('QuarmPlus ' + latest['tag'])
+                    else:
+                        self.check_errors.append('QuarmPlus ' + latest['tag'] + ' requires manual installation: ' + latest['reason'])
+        except Exception as e: self.check_errors.append('QuarmPlus release check: ' + str(e))
+        self.version_cache.pop('kaichofx', None)
         if self.is_kaichofx_installed():
             try:
                 release = fetch_release(requests, 'IraLeePNG/KaichoFX_quarm_spellparticles')
                 self.version_cache['kaichofx'] = (release, time.time())
-                if release_is_newer(release['tag_name'], self.ui_versions.get('KaichoFX', {})): updates.append('KaichoFX')
+                if release_is_newer(release['tag_name'], self.ui_versions.get('KaichoFX', {})):
+                    updates.append('KaichoFX')
             except Exception as e: self.check_errors.append(str(e))
+        # PQ Companion is a manual external installer; Quarm Patcher uses a
+        # pinned archive. Neither has a trustworthy installed-version record
+        # or automatic release comparison, so neither belongs in this list.
         return updates
 
     def refresh_zeal_binary_version(self, latest_tag=None):
@@ -681,79 +751,209 @@ class ModernLoadingScreen(tk.Tk):
             self.log_message('Zeal binary verification unavailable; using locally detected or saved information: ' + str(error), 'yellow')
 
     # -- Buttons --
+    @staticmethod
+    def status_palette():
+        # One source of truth for the addon, directory, UI and legend colors.
+        return {
+            'ready': ('#0078D4', 'white', 'Installed / ready'),
+            'update': ('#FFFF00', 'black', 'Update available'),
+            'missing': ('#FF4040', 'white', 'Not installed / not selected'),
+            'alternate': ('#FF9913', 'black', 'Downgrade / alternate release'),
+            'ui_installed': ('#008000', 'white', 'Installed UI'),
+            'unknown': ('#666666', 'white', 'Unknown / unavailable'),
+        }
+
+    def status_button_style(self, state):
+        color, fg, _ = self.status_palette()[state]
+        return dict(bg=color, fg=fg, activebackground='#106EBE' if state == 'ready' else color,
+                    activeforeground=fg)
+
+    def set_status_button(self, button, text, state):
+        button.config(text=text, **self.status_button_style(state))
+
+    def _configure_release_button(self, button, name, installed, record, selected, latest):
+        """Distinguish install, update, unknown version and explicit downgrade."""
+        current = record.get('raw', 'Unknown')
+        current_key = release_version_key(current)
+        selected_key = release_version_key(selected)
+        if not installed:
+            text, state = f'Install {name} ({selected})', 'missing'
+        elif current_key is None or record.get('detection') == 'unknown':
+            text, state = f'{name} (version unknown)', 'unknown'
+        elif selected_key is None:
+            text, state = f'{name} ({current})', 'unknown'
+        elif release_is_newer(selected, record):
+            text, state = f'Update {name} ({selected})', 'update'
+        elif release_is_newer(current, {'raw': selected}):
+            text, state = f'Install {name} ({selected})', 'alternate'
+        elif release_is_newer(latest, record):
+            text, state = f'{name} ({current})', 'update'
+        elif release_version_key(latest) is None:
+            text, state = f'{name} ({current})', 'unknown'
+        else:
+            text, state = f'{name} ({current}) ☑', 'ready'
+        self.set_status_button(button, text, state)
+
+    def update_official_zeal_notice(self, latest):
+        """Advisory only: compare the official release with the installed beta's base."""
+        notice = ''
+        record = self.ui_versions.get('Zeal', {})
+        if (self.is_zeal_installed() and record.get('repo') == ANARKY_ZEAL_REPO
+                and record.get('detection') != 'unknown'):
+            try:
+                beta = beta_tag_key(record.get('raw'))
+                # Compare base versions, not prerelease precedence: official
+                # v1.5.2 does not count as newer than v1.5.2-beta28.
+                official = self_update.version_key(latest)
+                if official > beta[:4]:
+                    variant = ' (Private)' if record.get('variant') == 'private' else ''
+                    notice = (f'Official Zeal {latest} available.\n'
+                              f'You are on AnarKy Beta release {beta[-1]}{variant}.')
+            except ValueError:
+                pass
+        # This is a separate display line, never an item in the update list.
+        self.official_zeal_notice = notice
+        rate_check = getattr(requests, 'rate_limit_notice', None)
+        rate_notice = rate_check() if callable(rate_check) else ''
+        combined = '\n'.join(part for part in (notice, rate_notice) if part)
+        label = getattr(self, 'status_label', None)
+        if label is not None:
+            label.config(text=combined, fg='#ADD8E6')
+
     def update_zeal_button(self):
         if not self.zeal_update_button: return
         zd = self.get_cached_version("zeal_versions", lambda: self.fetch_versions("CoastalRedwood/Zeal"))
-        lat = zd["full"][0] if zd["full"] else "Unknown"; ln = self.normalize_version(lat) if lat != "Unknown" else "0.0.0"
-        sel = self.selected_zeal_version.get(); cur = self.ui_versions.get("Zeal", {}).get("raw", "Unknown"); cn = self.normalize_version(cur)
-        if sel == "Latest": sel = lat; self.selected_zeal_version.set(sel)
+        latest = zd["full"][0] if zd["full"] else "Unknown"
+        self.update_official_zeal_notice(latest)
+        sel = self.selected_zeal_version.get()
+        if sel == "Latest":
+            sel = latest
+            self.selected_zeal_version.set(sel)
         record = self.ui_versions.get("Zeal", {})
+        cur = record.get("raw", "Unknown")
+        installed = self.is_zeal_installed()
         if sel.startswith(ANARKY_PRIVATE_PREFIX):
             tag = sel[len(ANARKY_PRIVATE_PREFIX):]
-            current = (self.is_zeal_installed() and record.get('repo') == ANARKY_ZEAL_REPO
+            current = (installed and record.get('repo') == ANARKY_ZEAL_REPO
                        and record.get('variant') == 'private' and cur == tag
                        and record.get('detection') == 'binary_sha256')
-            self.zeal_update_button.config(text=f'Private: {tag}' + (' ☑' if current else ''),
-                                           bg='#0078D4', fg='white')
+            state = 'missing' if not installed else ('ready' if current and self.anarky_private_tag else 'unknown')
+            if current:
+                try:
+                    if beta_tag_key(self.anarky_private_tag) > beta_tag_key(cur):
+                        state = 'update'  # Newer private build must be installed manually.
+                except ValueError:
+                    pass
+            self.set_status_button(self.zeal_update_button,
+                                   f'Private: {tag}' + (' ☑' if current else ''), state)
             return
         if sel.startswith(ANARKY_BETA_PREFIX):
             tag = sel[len(ANARKY_BETA_PREFIX):]
-            installed = (self.is_zeal_installed() and record.get('repo') == ANARKY_ZEAL_REPO
-                         and record.get('variant') != 'private')
-            current = installed and cur == tag and record.get('detection') == 'binary_sha256'
-            label = ('Anarky Beta: ' + tag + ' ☑') if current else ('Install Beta: ' + tag)
-            self.zeal_update_button.config(text=label, bg='#0078D4' if current else 'yellow',
-                                           fg='white' if current else 'black')
+            same_channel = (installed and record.get('repo') == ANARKY_ZEAL_REPO
+                            and record.get('variant') != 'private')
+            label = 'Install Beta: ' + tag
+            if not installed:
+                state = 'missing'
+            elif not same_channel:
+                # Switching from official or private to public beta.
+                try:
+                    beta_tag_key(tag)
+                    state = 'alternate'
+                except ValueError:
+                    state = 'unknown'
+            else:
+                try:
+                    if record.get('detection') == 'unknown':
+                        raise ValueError('Unknown installed beta')
+                    target, local = beta_tag_key(tag), beta_tag_key(cur)
+                    if target > local:
+                        state, label = 'update', 'Update Beta: ' + tag
+                    elif target < local:
+                        state = 'alternate'
+                    elif record.get('detection') == 'binary_sha256':
+                        state, label = ('ready' if self.anarky_beta_tag else 'unknown'), 'Anarky Beta: ' + tag + ' ☑'
+                        try:
+                            if beta_tag_key(self.anarky_beta_tag) > local:
+                                state = 'update'
+                        except ValueError:
+                            pass
+                    else:
+                        state, label = 'unknown', 'Anarky Beta: ' + tag
+                except ValueError:
+                    state, label = 'unknown', 'Anarky Beta: ' + tag
+            self.set_status_button(self.zeal_update_button, label, state)
             return
-        if self.is_zeal_installed() and record.get('repo') == ANARKY_ZEAL_REPO and sel not in ("Unknown", "Loading...", ""):
-            self.zeal_update_button.config(text=f"Install Zeal ({sel})", bg="#FF9913", fg="black", activebackground="#FF9913")
+        if installed and record.get('repo') == ANARKY_ZEAL_REPO and record.get('detection') != 'unknown' and release_version_key(sel) is not None:
+            self.set_status_button(self.zeal_update_button, f"Install Zeal ({sel})", 'alternate')
             return
-        if not self.is_zeal_installed(): self.zeal_update_button.config(text=f"Install Zeal ({sel})", bg="yellow", fg="black", activebackground="yellow")
-        elif cur == "Unknown": self.zeal_update_button.config(text="Zeal (version unknown)", bg="#0078D4", fg="white", activebackground="#106EBE")
-        elif sel in ("Unknown", "Loading...", ""): self.zeal_update_button.config(text="Zeal (?)", bg="#0078D4", fg="white", activebackground="#106EBE")
-        else:
-            sn = self.normalize_version(sel); sr, cr, lr = sel.lstrip("v"), cur.lstrip("v"), lat.lstrip("v")
-            if cn == ln and cr == lr and sn == cn: self.zeal_update_button.config(text=f"Zeal ({cur}) \u2611", bg="#0078D4", fg="white", activebackground="#106EBE")
-            elif sn == cn and sr == cr: self.zeal_update_button.config(text=f"Zeal ({cur})", bg="#FF4040", fg="white", activebackground="#CC3333")
-            elif version.parse(sn) < version.parse(cn): self.zeal_update_button.config(text=f"Install Zeal ({sel})", bg="#FF9913", fg="black", activebackground="#FF9913")
-            else: self.zeal_update_button.config(text=f"Install Zeal ({sel})", bg="yellow", fg="black", activebackground="yellow")
+        self._configure_release_button(self.zeal_update_button, 'Zeal', installed, record, sel, latest)
 
     def update_quarmtool_button(self):
         if not self.quarmtool_update_button: return
-        sel = self.selected_quarmtool_version.get(); cur = self.ui_versions.get("QuarmTool", {}).get("raw", "Unknown"); cn = self.normalize_version(cur)
-        lq = self.quarmtool_versions[0] if self.quarmtool_versions else "Unknown"; ln = self.normalize_version(lq) if lq != "Unknown" else "0.0.0"
-        if not self.is_quarmtool_installed():
-            if sel in ("Unknown", "Loading...", ""): sel = lq; self.selected_quarmtool_version.set(sel)
-            self.quarmtool_update_button.config(text=f"Install QuarmTool ({sel})", bg="yellow", fg="black", activebackground="yellow")
-        elif sel in ("Unknown", "Loading...", ""): self.quarmtool_update_button.config(text="QuarmTool (?)", bg="#0078D4", fg="white", activebackground="#106EBE")
-        else:
-            sn = self.normalize_version(sel); sr, cr, lr = sel.lstrip("v"), cur.lstrip("v"), lq.lstrip("v")
-            if sn == cn and sr == cr and cn == ln: self.quarmtool_update_button.config(text=f"QuarmTool ({cur}) \u2611", bg="#0078D4", fg="white", activebackground="#106EBE")
-            elif sn == cn and sr == cr: self.quarmtool_update_button.config(text=f"QuarmTool ({cur})", bg="#FF4040", fg="white", activebackground="#CC3333")
-            elif version.parse(sn) < version.parse(cn): self.quarmtool_update_button.config(text=f"Install QuarmTool ({sel})", bg="#FF9913", fg="black", activebackground="#FF9913")
-            else: self.quarmtool_update_button.config(text=f"Install QuarmTool ({sel})", bg="yellow", fg="black", activebackground="yellow")
+        sel = self.selected_quarmtool_version.get()
+        latest = self.quarmtool_versions[0] if self.quarmtool_versions else "Unknown"
+        if sel in ("Unknown", "Loading...", "", "Latest"):
+            sel = latest
+            self.selected_quarmtool_version.set(sel)
+        self._configure_release_button(self.quarmtool_update_button, 'QuarmTool', self.is_quarmtool_installed(),
+                                       self.ui_versions.get('QuarmTool', {}), sel, latest)
+
+    def refresh_quarmplus_versions(self):
+        self.quarmplus_releases = []
+        self.selected_quarmplus_version.set(APP_VERSION)
+        self.quarmplus_version_var.set('Unknown')
+        self.quarmplus_releases = self_update.fetch_catalog(requests)
+        latest = self.quarmplus_releases[0] if self.quarmplus_releases else None
+        self.quarmplus_version_var.set(latest['tag'] if latest else 'Unknown')
+        current = self_update.version_key(APP_VERSION)
+        self.selected_quarmplus_version.set(latest['tag'] if latest and latest['asset'] and latest['key'] > current else APP_VERSION)
 
     def update_quarmplus_button(self):
-        if self.quarmplus_update_button:
-            self.quarmplus_update_button.config(text=f'QuarmPlus {APP_VERSION}', bg='#0078D4', fg='white')
+        if not self.quarmplus_update_button: return
+        label = self.selected_quarmplus_version.get()
+        selected = self_update.version_key(label)
+        current = self_update.version_key(APP_VERSION)
+        if selected > current:
+            text, state = f'QuarmPlus {label}', 'update'
+        elif selected < current:
+            text, state = f'Install {label}', 'alternate'
+        else:
+            text, state = f'QuarmPlus {APP_VERSION} ☑', 'ready'
+            releases = getattr(self, 'quarmplus_releases', [])
+            if releases and releases[0]['asset'] and releases[0]['key'] > current:
+                state = 'update'
+        self.set_status_button(self.quarmplus_update_button, text, state)
 
     def update_patcher_button(self):
         if not self.patcher_button: return
         inst = self.is_quarm_patcher_installed()
-        self.patcher_button.config(text="Quarm Patcher \u2611" if inst else "Install Quarm Patcher", fg="white", bg="#0078D4" if inst else "#FF4040", activebackground="#106EBE" if inst else "#FF4040")
+        self.set_status_button(self.patcher_button, "Quarm Patcher \u2611" if inst else "Install Quarm Patcher",
+                               'ready' if inst else 'missing')
 
     def update_kaichofx_button(self):
         if not self.kaichofx_button: return
-        current = self.ui_versions.get('KaichoFX', {}).get('raw', 'Unknown')
+        record = self.ui_versions.get('KaichoFX', {})
+        current = record.get('raw', 'Unknown')
         cached = self.version_cache.get('kaichofx')
-        newer = bool(cached and release_is_newer(cached[0]['tag_name'], self.ui_versions.get('KaichoFX', {})))
-        text = 'Install KaichoFX' if not self.is_kaichofx_installed() else ('Update KaichoFX' if newer else f'KaichoFX ({current})')
-        self.kaichofx_button.config(text=text, bg='yellow' if newer else '#0078D4')
+        installed = self.is_kaichofx_installed()
+        newer = bool(installed and cached and release_is_newer(cached[0]['tag_name'], record))
+        if not installed:
+            text, state = 'Install KaichoFX', 'missing'
+        elif release_version_key(current) is None or record.get('detection') == 'unknown':
+            text, state = 'KaichoFX (version unknown)', 'unknown'
+        elif newer:
+            text, state = 'Update KaichoFX', 'update'
+        elif not cached or type(release_version_key(cached[0]['tag_name'])) is not type(release_version_key(current)):
+            text, state = f'KaichoFX ({current})', 'unknown'
+        else:
+            text, state = f'KaichoFX ({current})', 'ready'
+        self.set_status_button(self.kaichofx_button, text, state)
 
     def update_pqcompanion_button(self):
         if not self.pqcompanion_button: return
         inst = self.is_pqcompanion_installed()
-        self.pqcompanion_button.config(text="PQ Companion \u2611" if inst else "Install PQ Companion", fg="white", bg="#0078D4" if inst else "#FF4040", activebackground="#106EBE" if inst else "#FF4040")
+        self.set_status_button(self.pqcompanion_button, "PQ Companion \u2611" if inst else "Download PQ Companion",
+                               'ready' if inst else 'missing')
 
     def update_dir_buttons(self):
         entries = [
@@ -767,11 +967,8 @@ class ModernLoadingScreen(tk.Tk):
                 continue
             selected = bool(directory and Path(directory).is_dir()
                             and (required_file is None or (Path(directory) / required_file).is_file()))
-            button.config(text=label + (' \u2611' if selected else ''),
-                          bg='#0078D4' if selected else '#FFD700',
-                          fg='white' if selected else 'black',
-                          activebackground='#106EBE' if selected else '#FFE44D',
-                          activeforeground='white' if selected else 'black')
+            self.set_status_button(button, label + (' \u2611' if selected else ''),
+                                   'ready' if selected else 'missing')
 
     def update_ui_selection(self):
         if "UI Selection" not in self.section_frames: return
@@ -782,11 +979,11 @@ class ModernLoadingScreen(tk.Tk):
         self.section_frames["UI Selection"] = (h, cf)
         for label in ["NillipussUI_1080p", "NillipussUI_1440p"]:
             inst = self.is_ui_installed(label, self.zeal_dir.get())
-            tk.Button(cf, text=label, command=lambda l=label: self.install_ui_files_for_update(l), font=("Segoe UI", 10), fg="white" if inst else "black", bg="#008000" if inst else "#0078D4", activebackground="#008000" if inst else "#106EBE").pack(fill=tk.X, pady=2)
+            tk.Button(cf, text=label, command=lambda l=label: self.install_ui_files_for_update(l), font=("Segoe UI", 10), **self.status_button_style('ui_installed' if inst else 'missing')).pack(fill=tk.X, pady=2)
         for cn in list(self.custom_uis.keys()):
             inst = self._is_custom_ui_installed(cn)
             row = tk.Frame(cf, bg="black"); row.pack(fill=tk.X, pady=2)
-            tk.Button(row, text=f"\u2605 {cn}", command=lambda n=cn: self.install_custom_ui(n), font=("Segoe UI", 10), fg="white" if inst else "black", bg="#008000" if inst else "#0078D4", activebackground="#008000" if inst else "#106EBE").pack(side=tk.LEFT, fill=tk.X, expand=True)
+            tk.Button(row, text=f"\u2605 {cn}", command=lambda n=cn: self.install_custom_ui(n), font=("Segoe UI", 10), **self.status_button_style('ui_installed' if inst else 'missing')).pack(side=tk.LEFT, fill=tk.X, expand=True)
             tk.Button(row, text="\u270E", command=lambda n=cn: self.edit_custom_ui_path(n), font=("Segoe UI", 9), fg="white", bg="#555555", activebackground="#777777", width=2).pack(side=tk.RIGHT)
             tk.Button(row, text="\u2715", command=lambda n=cn: self.remove_custom_ui(n), font=("Segoe UI", 9), fg="white", bg="#AA0000", activebackground="#CC0000", width=2).pack(side=tk.RIGHT)
         tk.Button(cf, text="+ Add Custom UI...", command=self.add_custom_ui_dialog, font=("Segoe UI", 10, "italic"), fg="#AAAAAA", bg="#1A1A1A", activebackground="#333333", activeforeground="white").pack(fill=tk.X, pady=(5, 2))
@@ -805,30 +1002,151 @@ class ModernLoadingScreen(tk.Tk):
         except Exception as error:
             self.log_message('Could not open ' + url + ': ' + str(error), 'red')
 
-    def addon_row(self, parent, repository):
-        # Preserve the sidebar footprint while reserving space for the globe.
-        row = tk.Frame(parent, bg='black', width=190, height=29)
+    @staticmethod
+    def addon_information(addon):
+        # Local read-only summaries; the globe still opens the upstream project.
+        summaries = {
+            'Zeal': (
+                'An in-game quality-of-life extension for the classic EverQuest client.',
+                ('Enhanced game interface and configurable client options',
+                 'Maps, additional commands and targeting conveniences',
+                 'Optional AnarKy beta builds from the version menu'),
+                'Installed into the EverQuest game directory.'),
+            'QuarmTool': (
+                'A companion utility that reads game logs and permitted data provided by Zeal.',
+                ('Spell and cooldown timers, combat statistics and damage tracking',
+                 'Map tools, mob information and respawn reminders',
+                 'Audio/visual alerts for important game events'),
+                'Runs separately from EverQuest. Select its own installation folder.'),
+            'PQ Companion': (
+                'A desktop companion for organizing and tracking your Project Quarm gameplay.',
+                ('Combat analysis, alerts and raid tools',
+                 'Loot and chat history, spell checklists and character information',
+                 'Searchable game information and planning tools'),
+                'Download and run its separate installer; the download button opens its release page.'),
+            'QuarmPlus': (
+                'This launcher brings Project Quarm addons, configuration and tools together.',
+                ('Install and manage supported addons and user interfaces',
+                 'Launch the game, patcher and external companion tools',
+                 'Check for newer releases and manage QuarmPlus updates'),
+                'Maintained by AnarKy.'),
+            'Quarm Patcher': (
+                'A utility for keeping the Project Quarm game client files up to date.',
+                ('Download or repair the patcher in the selected game folder',
+                 'Run the patcher to obtain required game-file changes'),
+                'QuarmPlus currently installs a pinned patcher package.'),
+            'KaichoFX': (
+                'An optional visual enhancement pack with customized EverQuest spell particles.',
+                ('Reworked spell visuals and particle effects',
+                 'Changes the appearance of spells rather than character abilities'),
+                'Installed into the game directory; QuarmPlus also configures spell-effect settings.'),
+        }
+        return summaries[addon]
+
+    def show_addon_info(self, addon):
+        description, features, note = self.addon_information(addon)
+        self.active_addon_info = addon
+        panel = self.hero_info
+        for child in panel.winfo_children():
+            child.destroy()
+        tk.Button(panel, text='← Back', command=self.close_addon_info,
+                  font=('Segoe UI', 10), bg='#0078D4', fg='white',
+                  activebackground='#106EBE', activeforeground='white').pack(anchor='nw', padx=12, pady=(12, 18))
+        tk.Label(panel, text=addon, bg='black', fg='white',
+                 font=('Segoe UI', 21, 'bold')).pack(anchor='w', padx=14, pady=(0, 12))
+        tk.Label(panel, text=description, bg='black', fg='#ADD8E6',
+                 font=('Segoe UI', 11), justify='left', wraplength=390).pack(anchor='w', padx=14, pady=(0, 18))
+        tk.Label(panel, text='What it does', bg='black', fg='white',
+                 font=('Segoe UI', 11, 'bold')).pack(anchor='w', padx=14, pady=(0, 8))
+        for feature in features:
+            tk.Label(panel, text='• ' + feature, bg='black', fg='white',
+                     font=('Segoe UI', 10), justify='left', wraplength=385).pack(anchor='w', padx=20, pady=(0, 8))
+        tk.Label(panel, text=note, bg='black', fg='#BBBBBB', font=('Segoe UI', 10),
+                 justify='left', wraplength=390).pack(anchor='w', padx=14, pady=(15, 0))
+        panel.place(relx=0, rely=0, relwidth=1, relheight=1)
+        panel.lift()
+
+    def close_addon_info(self):
+        self.hero_info.place_forget()
+        self.active_addon_info = None
+
+    def add_info_button(self, parent, addon):
+        info = tk.Canvas(parent, width=23, height=27, bg='black',
+                         highlightthickness=0, bd=0, cursor='hand2', takefocus=True)
+        info.pack(side=tk.RIGHT, padx=(4, 0))
+        # Draw the circle on a black canvas; keep the existing hit target.
+        info.create_oval(1, 3, 22, 24, fill='#0078D4', outline='', tags='button-face')
+        # Draw the circled i to avoid Unicode font and DPI clipping issues.
+        info.create_oval(3, 5, 20, 22, outline='white', width=1)
+        info.create_oval(10.5, 8, 12.5, 10, fill='white', outline='')
+        info.create_line(11.5, 12, 11.5, 18, fill='white', width=2)
+        action = lambda event=None: self.show_addon_info(addon)
+        for event in ('<Button-1>', '<Return>', '<space>'):
+            info.bind(event, action)
+        info.bind('<Enter>', lambda event: info.itemconfigure('button-face', fill='#106EBE'))
+        info.bind('<Leave>', lambda event: info.itemconfigure('button-face', fill='#0078D4'))
+        info.bind('<FocusIn>', lambda event: info.itemconfigure('button-face', outline='white', width=1))
+        info.bind('<FocusOut>', lambda event: info.itemconfigure('button-face', outline=''))
+        return info
+
+    def addon_row(self, parent, repository, addon):
+        # The section fills the canvas width; reserve a fixed-height row and
+        # let the main label use the remaining space after the globe and info.
+        row = tk.Frame(parent, bg='black', height=29)
         row.pack(fill=tk.X, pady=2)
         row.pack_propagate(False)
-        globe = tk.Canvas(row, width=26, height=27, bg='#0078D4',
-                          highlightthickness=0, cursor='hand2', takefocus=True)
-        globe.pack(side=tk.RIGHT, padx=(3, 0))
+        globe = tk.Canvas(row, width=25, height=27, bg='black',
+                          highlightthickness=0, bd=0, cursor='hand2', takefocus=True)
+        # Both visible faces have 21px diameters. Accounting for the
+        # canvas insets yields 5px from button to info and 5px between
+        # circles, with the same total 54px footprint as before.
+        globe.pack(side=tk.RIGHT, padx=(2, 0))
+        globe.create_oval(2, 3, 23, 24, fill='#0078D4', outline='', tags='button-face')
         # Draw the globe so it does not depend on emoji fonts being installed.
-        globe.create_oval(5, 5, 21, 21, outline='white', width=1)
-        globe.create_oval(10, 5, 16, 21, outline='white', width=1)
-        globe.create_line(5, 13, 21, 13, fill='white')
-        globe.create_arc(5, 9, 21, 17, start=0, extent=180, outline='white', style=tk.ARC)
+        globe.create_oval(4.5, 5, 20.5, 21, outline='white', width=1)
+        globe.create_oval(9.5, 5, 15.5, 21, outline='white', width=1)
+        globe.create_line(4.5, 13, 20.5, 13, fill='white')
+        globe.create_arc(4.5, 9, 20.5, 17, start=0, extent=180, outline='white', style=tk.ARC)
         action = lambda event=None: self.open_addon_page(repository)
         globe.bind('<Button-1>', action)
         globe.bind('<Return>', action)
         globe.bind('<space>', action)
-        globe.bind('<Enter>', lambda event: globe.configure(bg='#106EBE'))
-        globe.bind('<Leave>', lambda event: globe.configure(bg='#0078D4'))
-        globe.bind('<FocusIn>', lambda event: globe.configure(highlightthickness=1, highlightbackground='white'))
-        globe.bind('<FocusOut>', lambda event: globe.configure(highlightthickness=0))
+        globe.bind('<Enter>', lambda event: globe.itemconfigure('button-face', fill='#106EBE'))
+        globe.bind('<Leave>', lambda event: globe.itemconfigure('button-face', fill='#0078D4'))
+        globe.bind('<FocusIn>', lambda event: globe.itemconfigure('button-face', outline='white', width=1))
+        globe.bind('<FocusOut>', lambda event: globe.itemconfigure('button-face', outline=''))
+        self.add_info_button(row, addon)
         content = tk.Frame(row, bg='black')
         content.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         return content
+
+    def add_version_arrow(self, parent, addon):
+        # Use a drawn triangle, not a one-character button: font metrics and
+        # Windows DPI can clip the Unicode arrow in the narrower text button.
+        arrow = tk.Canvas(parent, width=25, height=27, bg='#0078D4',
+                          highlightthickness=0, bd=0, cursor='hand2', takefocus=True)
+        arrow.pack(side=tk.RIGHT, fill=tk.Y, padx=(1, 0))
+        def redraw(event=None):
+            w, h = arrow.winfo_width(), arrow.winfo_height()
+            arrow.delete('indicator')
+            x, y = w / 2, h / 2
+            arrow.create_polygon(x-5, y-3, x+5, y-3, x, y+3,
+                                 fill='white', outline='', tags='indicator')
+        arrow.bind('<Configure>', redraw)
+        action = lambda event=None: self.show_version_dropdown(addon, parent)
+        arrow.bind('<Button-1>', action)
+        arrow.bind('<Return>', action)
+        arrow.bind('<space>', action)
+        arrow.bind('<Enter>', lambda event: arrow.configure(bg='#106EBE'))
+        arrow.bind('<Leave>', lambda event: arrow.configure(bg='#0078D4'))
+        # A drawn focus outline preserves the exact control dimensions.
+        def focus(event=None):
+            arrow.delete('focus-outline')
+            arrow.create_rectangle(1, 1, arrow.winfo_width()-2, arrow.winfo_height()-2,
+                                   outline='white', tags='focus-outline')
+        arrow.bind('<FocusIn>', focus)
+        arrow.bind('<FocusOut>', lambda event: arrow.delete('focus-outline'))
+        return arrow
 
     # -- Sections --
     def create_sections(self):
@@ -838,9 +1156,9 @@ class ModernLoadingScreen(tk.Tk):
                           ("Addons", [("Zeal", self.update_zeal, "zeal_install_button"), ("QuarmTool", self.update_quarmtool, "quarmtool_install_button"), ("PQ Companion", self.install_pqcompanion, "pqcompanion_button"), ("QuarmPlus", self.update_quarmplus, "quarmplus_install_button"), ("Quarm Patcher", self.install_quarm_patcher, "patcher_button"), ("KaichoFX", self.install_kaichofx, "kaichofx_button")]),
                           ("UI Selection", [("NillipussUI_1080p", lambda: self.install_ui_files_for_update("NillipussUI_1080p")), ("NillipussUI_1440p", lambda: self.install_ui_files_for_update("NillipussUI_1440p"))]),
                           ("Utilities", [("Apply WASD Shortcuts", self.apply_wasd_shortcuts), ("Optimize Settings", self.optimize_settings), ("Advanced Configurator", self.open_advanced_configurator)]),
-                          ("Links", [("Quarm Server GIT", lambda: self.open_addon_page("SecretsOTheP/EQMacEmu")), ("Quarm Database GIT", lambda: self.open_addon_page("SecretsOTheP/quests"))])]:
-            sf = tk.Frame(self.left_frame, bg="black"); sf.pack(fill=tk.X, padx=5, pady=5)
-            st = self.section_states.get(sn, True)
+                          ("Links", [("Quarm Server GIT", lambda: self.open_addon_page("SecretsOTheP/EQMacEmu")), ("Quarm Database GIT", lambda: self.open_addon_page("SecretsOTheP/quests")), ("Zeal EQW.dll", lambda: self.open_addon_page("CoastalRedwood/eqw_takp/releases")), ("Zeal EQGame.dll", lambda: self.open_addon_page("CoastalRedwood/akplus-dll/releases"))])]:
+            sf = tk.Frame(self.left_frame, bg="black"); sf.pack(fill=tk.X, padx=self.sidebar_section_padding, pady=5)
+            st = self.section_states.get(sn, sn not in ("Utilities", "Links"))
             hdr = tk.Label(sf, text=f"{chr(0x25BC) if st else chr(0x25B6)} {sn}", font=("Segoe UI", 12, "bold"), fg="white", bg="black", cursor="hand2")
             hdr.pack(anchor="w", padx=5, pady=2); hdr.bind("<Button-1>", lambda e, n=sn: self.toggle_section(n))
             cf = tk.Frame(sf, bg="black")
@@ -848,7 +1166,7 @@ class ModernLoadingScreen(tk.Tk):
             self.section_frames[sn] = (hdr, cf)
             for it in items:
                 if len(it) == 3:
-                    _, cmd, cid = it
+                    label, cmd, cid = it
                     if sn == 'Addons':
                         repository = {
                             'zeal_install_button': 'CoastalRedwood/Zeal',
@@ -858,7 +1176,7 @@ class ModernLoadingScreen(tk.Tk):
                             'patcher_button': 'blastlaster/pqdi4all',
                             'kaichofx_button': 'IraLeePNG/KaichoFX_quarm_spellparticles',
                         }[cid]
-                        ifr = self.addon_row(cf, repository)
+                        ifr = self.addon_row(cf, repository, label)
                     else:
                         ifr = tk.Frame(cf, bg="black"); ifr.pack(fill=tk.X, pady=2)
                     if cid == "dir_zeal":
@@ -869,37 +1187,82 @@ class ModernLoadingScreen(tk.Tk):
                         self.dir_pqcompanion_button = tk.Button(ifr, text="Select PQ Companion", command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE"); self.dir_pqcompanion_button.pack(fill=tk.X)
                     elif cid == "zeal_install_button":
                         zf = tk.Frame(ifr, bg="black"); zf.pack(fill=tk.X)
-                        self.zeal_update_button = tk.Button(zf, text="Zeal (?)", command=cmd, width=1, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.zeal_update_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
-                        tk.Button(zf, text="\u25BC", command=lambda: self.show_version_dropdown("Zeal", zf), font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE", width=1, padx=1).pack(side=tk.RIGHT)
+                        self.zeal_update_button = tk.Button(zf, text="Zeal (?)", command=cmd, width=1, font=("Segoe UI", 9), **self.status_button_style('unknown'))
+                        self.add_version_arrow(zf, "Zeal")
+                        self.zeal_update_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
                     elif cid == "quarmtool_install_button":
                         qf = tk.Frame(ifr, bg="black"); qf.pack(fill=tk.X)
-                        self.quarmtool_update_button = tk.Button(qf, text="QuarmTool (?)", command=cmd, width=1, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.quarmtool_update_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
-                        tk.Button(qf, text="\u25BC", command=lambda: self.show_version_dropdown("QuarmTool", qf), font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE", width=1, padx=1).pack(side=tk.RIGHT)
+                        self.quarmtool_update_button = tk.Button(qf, text="QuarmTool (?)", command=cmd, width=1, font=("Segoe UI", 9), **self.status_button_style('unknown'))
+                        self.add_version_arrow(qf, "QuarmTool")
+                        self.quarmtool_update_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
                     elif cid == "pqcompanion_button":
-                        self.pqcompanion_button = tk.Button(ifr, text="Install PQ Companion", command=cmd, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.pqcompanion_button.pack(fill=tk.X)
+                        self.pqcompanion_button = tk.Button(ifr, text="Download PQ Companion", command=cmd, font=("Segoe UI", 9), **self.status_button_style('unknown')); self.pqcompanion_button.pack(fill=tk.X)
                     elif cid == "quarmplus_install_button":
-                        self.quarmplus_update_button = tk.Button(ifr, text=f"QuarmPlus {APP_VERSION}", command=cmd, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.quarmplus_update_button.pack(fill=tk.X)
+                        pf = tk.Frame(ifr, bg="black"); pf.pack(fill=tk.X)
+                        self.quarmplus_update_button = tk.Button(pf, text=f"QuarmPlus {APP_VERSION}", command=cmd, width=1, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE")
+                        self.add_version_arrow(pf, "QuarmPlus")
+                        self.quarmplus_update_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
                     elif cid == "patcher_button":
-                        self.patcher_button = tk.Button(ifr, text="Install Quarm Patcher", command=cmd, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.patcher_button.pack(fill=tk.X)
+                        self.patcher_button = tk.Button(ifr, text="Install Quarm Patcher", command=cmd, font=("Segoe UI", 9), **self.status_button_style('unknown')); self.patcher_button.pack(fill=tk.X)
                     elif cid == "kaichofx_button":
-                        self.kaichofx_button = tk.Button(ifr, text="Install KaichoFX", command=cmd, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.kaichofx_button.pack(fill=tk.X)
+                        self.kaichofx_button = tk.Button(ifr, text="Install KaichoFX", command=cmd, font=("Segoe UI", 9), **self.status_button_style('unknown')); self.kaichofx_button.pack(fill=tk.X)
                 else:
-                    lb, cmd = it; tk.Button(cf, text=lb, command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE").pack(fill=tk.X, pady=2)
+                    lb, cmd = it
+                    state = ('ui_installed' if self.is_ui_installed(lb, self.zeal_dir.get()) else 'missing') if sn == "UI Selection" else 'ready'
+                    tk.Button(cf, text=lb, command=cmd, font=("Segoe UI", 10), **self.status_button_style(state)).pack(fill=tk.X, pady=2)
 
+        self.create_color_key()
         self.update_dir_buttons()
+        self.update_patcher_button()
+        self.update_pqcompanion_button()
+        self.update_kaichofx_button()
+
+    def create_color_key(self):
+        key = tk.Frame(self.left_frame, bg='black')
+        key.pack(fill=tk.X, padx=self.sidebar_section_padding, pady=(5, 4))
+        tk.Label(key, text='Color Key', font=('Segoe UI', 11, 'bold'),
+                 fg='white', bg='black').pack(anchor='w', padx=5, pady=(1, 3))
+        for color, _, label in self.status_palette().values():
+            row = tk.Frame(key, bg='black')
+            row.pack(fill=tk.X, padx=5, pady=1)
+            swatch = tk.Frame(row, width=13, height=13, bg=color)
+            swatch.pack(side=tk.LEFT, padx=(0, 7))
+            tk.Label(row, text=label, font=('Segoe UI', 9),
+                     fg='white', bg='black').pack(side=tk.LEFT)
 
     def toggle_section(self, n):
-        h, cf = self.section_frames[n]; cur = self.section_states.get(n, True); nw = not cur; self.section_states[n] = nw
+        h, cf = self.section_frames[n]; cur = self.section_states.get(n, n not in ("Utilities", "Links")); nw = not cur; self.section_states[n] = nw
         h.config(text=f"{chr(0x25BC) if nw else chr(0x25B6)} {n}")
         cf.pack(fill=tk.X) if nw else cf.pack_forget(); self.save_settings()
 
     def show_version_dropdown(self, app, pf):
+        if app == 'QuarmPlus':
+            m = tk.Menu(self, tearoff=0, bg="black", fg="white", font=("Segoe UI", 10))
+            current = self_update.version_key(APP_VERSION)
+            shown_current = False
+            for entry in self.quarmplus_releases:
+                tag = entry['tag']; installed = entry['key'] == current
+                shown_current = shown_current or installed
+                if not installed and not entry['asset']:
+                    m.add_command(label=tag + ' (manual only)', state='disabled')
+                else:
+                    m.add_command(label=tag + (' * (installed)' if installed else ''), command=lambda v=tag: self.select_version(app,v))
+            if not shown_current:
+                m.add_command(label=APP_VERSION + ' * (installed)', command=lambda: self.select_version(app,APP_VERSION))
+            b=pf.winfo_children()[-1]
+            try: m.tk_popup(b.winfo_rootx(), b.winfo_rooty()+b.winfo_height())
+            except tk.TclError: pass
+            finally:
+                try: m.grab_release()
+                except tk.TclError: pass
+            return
         vs = self.zeal_versions if app == "Zeal" else self.quarmtool_versions
         if app == "Zeal":
             self.refresh_anarky_beta()
         if not vs and app != "Zeal": self.log_message(f"No versions for {app}.", "yellow"); return
         m = tk.Menu(self, tearoff=0, bg="black", fg="white", font=("Segoe UI", 10))
-        record = self.ui_versions.get(app, {})
+        installed = self.is_zeal_installed() if app == "Zeal" else self.is_quarmtool_installed()
+        record = self.ui_versions.get(app, {}) if installed else {}
         cv = record.get("raw")
         if app == "Zeal":
             beta = self.anarky_beta_tag
@@ -927,6 +1290,10 @@ class ModernLoadingScreen(tk.Tk):
 
     @exclusive_operation
     def select_version(self, app, v):
+        if app == 'QuarmPlus':
+            self.selected_quarmplus_version.set(v)
+            self.update_quarmplus_button()
+            return
         (self.selected_zeal_version if app == "Zeal" else self.selected_quarmtool_version).set(v)
         (self.update_zeal_button if app == "Zeal" else self.update_quarmtool_button)()
 
@@ -970,6 +1337,7 @@ class ModernLoadingScreen(tk.Tk):
             self.update_dir_buttons(); self.update_pqcompanion_button()
 
     # -- Run --
+    @exclusive_operation
     def run_quarmtool(self):
         d = self.quarmtool_dir.get()
         if not d: self.log_message("Set QuarmTool directory.", "red"); return
@@ -978,6 +1346,7 @@ class ModernLoadingScreen(tk.Tk):
         try: subprocess.Popen([p], cwd=d); self.log_message("Started QuarmTool", "green")
         except Exception as e: self.log_message(str(e), "red")
 
+    @exclusive_operation
     def run_project_quarm(self):
         d = self.zeal_dir.get()
         if not d: self.log_message("Set Zeal directory.", "red"); return
@@ -986,11 +1355,13 @@ class ModernLoadingScreen(tk.Tk):
         try: subprocess.Popen([p], cwd=d); self.log_message("Started Project Quarm", "green")
         except Exception as e: self.log_message(str(e), "red")
 
+    @exclusive_operation
     def run_quarm_patcher(self):
         d = self.zeal_dir.get()
         if not d: self.log_message("Set Zeal directory.", "red"); return
         p = os.path.join(d, "eqemupatcher.exe")
         if not os.path.exists(p): self.log_message("Patcher not installed.", "red"); return
+        self._require_game_files_idle()
         try: subprocess.Popen([p], cwd=d, creationflags=subprocess.CREATE_NO_WINDOW); self.log_message("Started Patcher", "green")
         except Exception as e: self.log_message(str(e), "red")
 
@@ -1006,12 +1377,18 @@ class ModernLoadingScreen(tk.Tk):
     @exclusive_operation
     def check_and_install_updates(self):
         self.log_message('Checking for updates...'); self.update_progress(0)
+        cache_before = getattr(requests, 'cache_hits', 0)
         try:
             updates = self._check_all_updates()
-            message = ('Updates available: ' + ', '.join(updates)) if updates else 'No newer releases found.'
+            message = ('Updates available: ' + ', '.join(updates)) if updates else 'No addon updates available.'
             if self.check_errors:
-                self.log_message(message + ' Some checks failed: ' + '; '.join(self.check_errors), 'yellow')
-            else: self.log_message(message, '#ADD8E6' if updates else 'green')
+                prefix = message if updates else 'Update status incomplete.'
+                self.log_message(prefix + ' Some checks failed: ' + '; '.join(dict.fromkeys(self.check_errors)), 'yellow')
+            else:
+                cache_after = getattr(requests, 'cache_hits', 0)
+                if isinstance(cache_before, int) and isinstance(cache_after, int) and cache_after > cache_before:
+                    message += ' Recent cached release information used.'
+                self.log_message(message, '#ADD8E6' if updates else 'green')
         except Exception as e: self.log_message(f'Update check failed: {e}', 'red')
         finally:
             self.update_progress(100); self.update_zeal_button(); self.update_quarmtool_button(); self.update_quarmplus_button(); self.update_patcher_button(); self.update_kaichofx_button(); self.update_pqcompanion_button(); self.update_dir_buttons(); self.update_ui_selection()
@@ -1054,27 +1431,56 @@ class ModernLoadingScreen(tk.Tk):
         else: self.log_message('QuarmTool update failed: ' + self.last_update_error, 'red')
         self.update_progress(100); self.update_quarmtool_button()
 
+    @exclusive_operation
     def update_quarmplus(self):
-        self.clipboard_clear(); self.clipboard_append(f"https://github.com/{QUARMPLUS_REPO}/releases/latest")
-        self.log_message("QuarmPlus releases URL copied.", "green")
+        tag = self.selected_quarmplus_version.get()
+        current = self_update.version_key(APP_VERSION)
+        if self_update.version_key(tag) == current:
+            self.log_message(f'QuarmPlus {APP_VERSION} is installed.', 'green'); return
+        if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
+            self.log_message('Source-mode updates must be installed manually from GitHub.', 'yellow'); return
+        entry = next((e for e in self.quarmplus_releases if e['tag'] == tag and e['asset']), None)
+        if not entry:
+            self.log_message('Select a verified release after checking for updates.', 'red'); return
+        downgrade = entry['key'] < current
+        warning = '\n\nOlder releases may not have a self-updater. Settings are retained.' if downgrade else ''
+        if entry['key'] < self_update.version_key('v1.3'):
+            warning += '\nThis older version cannot confirm its GUI startup; only a process-survival check is available.'
+        if not messagebox.askyesno('Update QuarmPlus', f'Install QuarmPlus {tag} and restart the launcher?\nThe current EXE will be backed up.' + warning, parent=self): return
+        stage = None
+        try:
+            expected = self_update.expected_hash(requests, entry)
+            stage = self_update.make_stage(sys.executable)
+            incoming = stage / 'incoming.exe'
+            if not self.download_with_retry(entry['asset']['browser_download_url'], str(incoming)):
+                raise RuntimeError('QuarmPlus EXE download failed.')
+            self_update.verified_exe(incoming, expected, entry['asset']['size'])
+            if not self.save_settings(): raise RuntimeError('Settings could not be saved; update cancelled.')
+            self_update.start_worker(stage, sys.executable, expected, entry['asset']['size'], tag)
+        except Exception as error:
+            if stage: shutil.rmtree(stage, ignore_errors=True)
+            self.log_message(f'QuarmPlus update failed: {error}', 'red'); return
+        self.destroy()  # worker waits until this process exits before replacing the EXE
+
 
     @exclusive_operation
     def install_quarm_patcher(self):
         folder = self._require_game_directory()
+        self._require_game_files_idle()
         asset = {'name': 'QuarmPatcher.zip', 'browser_download_url': 'https://github.com/blastlaster/pqdi4all/releases/download/0.2/QuarmPatcher.zip'}
         with tempfile.TemporaryDirectory(prefix='quarmplus-patcher-') as temp:
             archive = self._download_asset(asset, temp)
-            install_release_zip(archive, folder, 'Patcher')
+            install_release_zip(archive, folder, 'Patcher', before_write=self._require_game_files_idle)
         self.log_message('Quarm Patcher installed. Existing installs can be repaired with this button.', 'green')
         self.update_patcher_button(); self.update_progress(100)
 
     def install_pqcompanion(self):
-        self.clipboard_clear(); self.clipboard_append("https://github.com/jasonsoprovich/pq-companion/releases/latest")
-        self.log_message("PQ Companion URL copied! Download the latest .exe installer and run it.", "green")
+        self.open_addon_page('jasonsoprovich/pq-companion/releases/latest')
 
     @exclusive_operation
     def install_kaichofx(self):
         folder = self._require_game_directory()
+        self._require_game_files_idle()
         release = fetch_release(requests, 'IraLeePNG/KaichoFX_quarm_spellparticles')
         asset = select_asset(release, ('.zip', '.7z'))
         with tempfile.TemporaryDirectory(prefix='quarmplus-effects-') as temp:
@@ -1088,8 +1494,9 @@ class ModernLoadingScreen(tk.Tk):
                 staged = temp / ('updated-' + filename)
                 staged.write_bytes(ini_bytes(folder / filename, changes))
                 plan[Path(filename)] = staged
-            install_files(folder, plan)
+            install_files(folder, plan, before_write=self._require_game_files_idle)
         self.ui_versions['KaichoFX'] = {'raw': release['tag_name'], 'normalized': self.normalize_version(release['tag_name'])}
+        self.version_cache['kaichofx'] = (release, time.time())
         if self.save_settings(): self.log_message(f'Installed KaichoFX ({release["tag_name"]})', 'green')
         self.update_kaichofx_button(); self.update_progress(100)
 
@@ -1097,6 +1504,7 @@ class ModernLoadingScreen(tk.Tk):
     @exclusive_operation
     def install_ui_files_for_update(self, name):
         self._require_game_directory()
+        self._require_game_files_idle()
         repos = {'NillipussUI_1080p': 'NilliP/NillipussUI_1080p', 'NillipussUI_1440p': 'NilliP/NillipussUI_1440p'}
         if name not in repos: raise ValueError('Unknown built-in UI.')
         release = fetch_release(requests, repos[name])
@@ -1159,6 +1567,7 @@ class ModernLoadingScreen(tk.Tk):
     def install_custom_ui(self, name):
         self._require_game_directory()
         if name not in self.custom_uis: return
+        self._require_game_files_idle()
         info = self.custom_uis[name]
         valid_folder(info.get('folder', name))
         tag = None
@@ -1189,7 +1598,9 @@ class ModernLoadingScreen(tk.Tk):
         source = contained_path(folder, old); target = contained_path(folder, new)
         if target.exists(): raise ValueError('That UI destination already exists; nothing was changed.')
         moved = source.is_dir()
-        if moved: source.rename(target)
+        if moved:
+            self._require_game_files_idle()
+            source.rename(target)
         info['folder'] = new
         if not self.save_settings():
             info['folder'] = old
@@ -1222,6 +1633,7 @@ class ModernLoadingScreen(tk.Tk):
         targets = [existing[name.lower()] for name in self.INCOMPATIBLE_UIS if name.lower() in existing]
         if not targets:
             self.log_message('No known incompatible UIs found.', 'green'); return
+        self._require_game_files_idle()
         backup = game / ('QuarmPlus-UI-Backup-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
         backup.mkdir()
         for target in targets: target.rename(backup / target.name)
@@ -1287,7 +1699,14 @@ class ModernLoadingScreen(tk.Tk):
     def check_and_update(self, app, selected, repo, folder):
         self.last_update_error = ''
         try:
-            if app == 'Zeal': self._require_game_directory()
+            if app == 'Zeal':
+                self._require_game_directory()
+                guard = self._require_game_files_idle
+            elif app == 'QuarmTool':
+                guard = self._require_quarmtool_idle
+            else:
+                raise ValueError('Unknown addon installation.')
+            guard()
             release = fetch_release(requests, repo, selected)
             manifest = read_release_manifest(requests, release) if repo == ANARKY_ZEAL_REPO else None
             build = manifest['builds']['standard'] if manifest else None
@@ -1296,13 +1715,43 @@ class ModernLoadingScreen(tk.Tk):
                 archive = self._download_asset(asset, temp)
                 if build and (file_sha256(archive) != build['zip_sha256'] or zeal_archive_sha256(archive) != build['zeal_sha256']):
                     raise ValueError('Standard beta ZIP or binary hash does not match its release manifest.')
-                install_release_zip(archive, folder, app)
+                install_release_zip(archive, folder, app, before_write=guard)
             self.last_installed_tag = release['tag_name']
             return True
         except Exception as e:
             self.last_update_error = str(e)
             self.log_message(f'{app} update error: {e}', 'red')
             return False
+
+    def _require_processes_closed(self, names):
+        """Check every process by case-insensitive executable name, not a window title."""
+        try:
+            clear_cache = getattr(psutil.process_iter, 'cache_clear', None)
+            if clear_cache is not None:
+                clear_cache()
+            active = sorted({p.info['name'].casefold()
+                             for p in psutil.process_iter(['name'])
+                             if p.info.get('name') and p.info['name'].casefold() in names})
+        except Exception:
+            message = 'Unable to verify that the required applications are closed. Operation cancelled. Please retry.'
+        else:
+            if not active:
+                return
+            running = '\n'.join(f'• {names[exe]} ({exe})' for exe in active)
+            message = ('The following running applications must be closed before continuing:'
+                       + '\n\n' + running
+                       + '\n\nClose the listed applications and try again. No installation changes were made.')
+        messagebox.showwarning('Operation blocked', message, parent=self)
+        raise RuntimeError(message.replace('\n', ' '))
+
+    def _require_game_files_idle(self):
+        self._require_processes_closed(
+            {'eqgame.exe': 'EverQuest', 'eqw.exe': 'EverQuest Windowed',
+             'everquest.exe': 'EverQuest', 'eqemupatcher.exe': 'Quarm Patcher'})
+
+    def _require_quarmtool_idle(self):
+        self._require_processes_closed(
+            {'quarmtool.exe': 'QuarmTool'})
 
     def _require_game_directory(self):
         folder = Path(self.zeal_dir.get())
@@ -1357,7 +1806,7 @@ class ModernLoadingScreen(tk.Tk):
             staged = temporary / 'updated-eqclient.ini'
             staged.write_bytes(ini_bytes(config, {}, [('Options', 'EQOptionsWindow')]))
             plan[Path('eqclient.ini')] = staged
-        install_files(game, plan)
+        install_files(game, plan, before_write=self._require_game_files_idle)
         return folders
 
     # -- State --
@@ -1371,19 +1820,23 @@ class ModernLoadingScreen(tk.Tk):
         except (OSError, ValueError): return False
 
     def is_zeal_installed(self):
-        zd = self.zeal_dir.get(); return bool(zd) and all(os.path.exists(os.path.join(zd, f)) for f in ["zeal.asi", "eqgame.exe"])
+        zd = self.zeal_dir.get(); return bool(zd) and all(os.path.isfile(os.path.join(zd, f)) for f in ["zeal.asi", "eqgame.exe"])
     def is_quarmtool_installed(self):
-        d = self.quarmtool_dir.get(); return bool(d) and os.path.exists(os.path.join(d, "QuarmTool.exe"))
+        d = self.quarmtool_dir.get(); return bool(d) and os.path.isfile(os.path.join(d, "QuarmTool.exe"))
     def is_quarm_patcher_installed(self):
-        zd = self.zeal_dir.get(); return bool(zd) and os.path.exists(os.path.join(zd, "eqemupatcher.exe"))
+        zd = self.zeal_dir.get(); return bool(zd) and os.path.isfile(os.path.join(zd, "eqemupatcher.exe"))
     def is_kaichofx_installed(self):
         zd = self.zeal_dir.get()
         if not zd: return False
-        return os.path.isdir(os.path.join(zd, "SpellEffects")) and "KaichoFX" in self.ui_versions
+        # A stock SpellEffects directory alone does not identify KaichoFX.
+        effects = Path(zd) / 'SpellEffects'
+        return (Path(zd, 'eqgame.exe').is_file() and 'KaichoFX' in self.ui_versions
+                and effects.is_dir() and any(p.is_file() for p in effects.rglob('*')))
     def is_pqcompanion_installed(self):
-        d = self.pqcompanion_dir.get(); return bool(d) and os.path.exists(os.path.join(d, "PQ Companion.exe"))
+        d = self.pqcompanion_dir.get(); return bool(d) and os.path.isfile(os.path.join(d, "PQ Companion.exe"))
 
     def delete_equi_options_window(self, folder):
+        self._require_game_files_idle()
         update_ini(Path(folder) / 'eqclient.ini', {}, [('Options', 'EQOptionsWindow')])
 
     # -- Utilities --
@@ -1397,6 +1850,7 @@ class ModernLoadingScreen(tk.Tk):
     def apply_wasd_shortcuts(self):
         folder = self._require_game_directory()
         values = {'KEYMAP_FORWARD': 'w', 'KEYMAP_BACK': 's', 'KEYMAP_RIGHT': 'd', 'KEYMAP_LEFT': 'a', 'KEYMAP_AUTOPRIM': 'q', 'KEYMAP_DUCK': 'l', 'KEYMAP_AUTORUN': '\\', 'KEYMAP_CycleTargetNPC': 'TAB', 'KEYMAP_CycleTargetPC': 'F1', 'KEYMAP_TARGETME': 'F3', 'KEYMAP_TARGETPC': 'F2', 'KEYMAP_SIT_STAND': 'x', 'KEYMAP_JUMP': 'SPACE'}
+        self._require_game_files_idle()
         update_ini(folder / 'eqclient.ini', {('KeyMaps', k): v for k, v in values.items()})
         self.log_message('WASD shortcuts applied; previous file retained as eqclient.ini.bak.', 'green')
 
@@ -1407,6 +1861,7 @@ class ModernLoadingScreen(tk.Tk):
             ('VideoMode', 'BitsPerPixel'): '32', ('VideoMode', 'RefreshRate'): '60',
             ('Defaults', 'NewUI'): 'TRUE', ('Defaults', 'OldUI'): 'FALSE', ('Defaults', 'TextureCache'): 'FALSE',
             ('Options', 'MaxFPS'): '144', ('Options', 'MaxBGFPS'): '60', ('Options', 'NoFPSLimiter'): 'FALSE'}
+        self._require_game_files_idle()
         update_ini(folder / 'eqclient.ini', changes)
         self.log_message('Video/FPS preset applied. Zeal map, raid, fonts, and nameplate preferences were preserved.', 'green')
 

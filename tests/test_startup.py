@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-TREE = ast.parse((ROOT / 'QuarmPlus.py').read_text())
+TREE = ast.parse((ROOT / 'QuarmPlus.py').read_text(encoding='utf-8'))
 FUNCTION = next(node for node in TREE.body if isinstance(node, ast.FunctionDef) and node.name == '_ensure_dependencies')
 
 

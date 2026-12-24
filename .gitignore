@@ -21,3 +21,10 @@ logs/
 # Locally cached/generated Zeal fingerprints (publish JSON as a release asset)
 zeal-beta-cache.json*
 zeal-builds.json
+
+# Local self-update staging and compiled checksum sidecars
+.quarmplus-update-*/
+*.exe.sha256
+
+# Public release metadata cache (local runtime state)
+github-release-cache.json*

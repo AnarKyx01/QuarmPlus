@@ -225,17 +225,31 @@ def zeal_binary_record(path, saved, beta_catalog=()):
     return record
 
 
-def release_is_newer(tag, record):
-    old = record.get('raw') if isinstance(record, dict) else None
-    if not old:
-        return True
-    if str(tag).lstrip('vV') == str(old).lstrip('vV'):
-        return False
+def release_version_key(tag):
+    """Return an ordered release key, or None for missing/unrecognized tags."""
+    if not isinstance(tag, str) or not tag.strip():
+        return None
     try:
-        return Version(str(tag).lstrip('vV')) > Version(str(old).lstrip('vV'))
+        value = Version(tag.strip().lstrip('vV'))
+        # 0.0.0 was historically persisted as an unknown-version sentinel.
+        return value if value != Version('0.0.0') else None
     except InvalidVersion:
-        # Opaque latest-release tags (e.g. effect packs) have no semver ordering.
-        return tag != old
+        # KaichoFX publishes numbered/lettered packs, e.g. version_4b_May2026.
+        # Compare revisions; arbitrary differing opaque tags are not evidence
+        # of a newer release. Dates are descriptive, not revision numbers.
+        match = re.fullmatch(r'version_(\d+)([a-z]?)(?:_[a-z]+\d{4})?', tag.strip(), re.I)
+        if match:
+            return (int(match.group(1)), match.group(2).lower())
+        return None
+
+
+def release_is_newer(tag, record):
+    if not isinstance(record, dict) or record.get('detection') == 'unknown':
+        return False
+    current = release_version_key(record.get('raw'))
+    latest = release_version_key(tag)
+    return (current is not None and latest is not None
+            and type(current) is type(latest) and latest > current)
 
 
 def select_asset(release, extensions=('.zip',), exact_name=None):
@@ -356,9 +370,10 @@ def file_map(root, prefix=Path()):
     return {Path(prefix) / p.relative_to(root): p for p in root.rglob('*') if p.is_file()}
 
 
-def install_files(destination, files, preserve_textures=False):
+def install_files(destination, files, preserve_textures=False, before_write=None):
     """Overlay files transactionally; never delete complete live UI folders."""
     destination = Path(destination).resolve()
+    if before_write is not None: before_write()
     destination.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='quarmplus-transaction-', dir=destination))
     touched = []
@@ -404,7 +419,7 @@ def install_files(destination, files, preserve_textures=False):
             shutil.rmtree(work, ignore_errors=True)
 
 
-def install_release_zip(archive, destination, app):
+def install_release_zip(archive, destination, app, before_write=None):
     destination = Path(destination)
     expected = {'Zeal': 'zeal.asi', 'QuarmTool': 'quarmtool.exe', 'Patcher': 'eqemupatcher.exe'}
     if app == 'Zeal' and not (destination / 'eqgame.exe').is_file():
@@ -413,7 +428,7 @@ def install_release_zip(archive, destination, app):
         root = unwrap_single_directory(extract_archive(archive, Path(temp) / 'stage'))
         if app in expected and not any(p.is_file() and p.name.lower() == expected[app] for p in root.iterdir()):
             raise ValueError('Archive is missing required file: ' + expected[app])
-        install_files(destination, file_map(root), preserve_textures=(app == 'Zeal'))
+        install_files(destination, file_map(root), preserve_textures=(app == 'Zeal'), before_write=before_write)
 
 
 class SafeConfigParser(configparser.ConfigParser):

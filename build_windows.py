@@ -1,12 +1,18 @@
 """Build the QuarmPlus Windows release using Python 3.12 or 3.14 x64."""
 from pathlib import Path
 import os
+import hashlib
 import struct
 import subprocess
 import sys
 import venv
 
 ROOT = Path(__file__).resolve().parent
+
+
+def write_checksum(output):
+    digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    output.with_name(output.name + '.sha256').write_text(digest + '  QuarmPlus.exe\n', encoding='ascii')
 
 
 def build():
@@ -20,12 +26,15 @@ def build():
     print('Building with Python %s (%d-bit)' % (sys.version.split()[0], struct.calcsize('P') * 8), flush=True)
     venv.EnvBuilder(with_pip=True).create(environment)
     python = str(environment / 'Scripts' / 'python.exe')
+    pip_install = [python, '-m', 'pip', '--isolated', 'install', '--index-url',
+                   'https://pypi.org/simple', '--require-hashes', '--only-binary=:all:']
     commands = [
-        [python, '-m', 'pip', 'install', '--require-hashes', '--only-binary=:all:', '-r', lock],
+        pip_install + ['--upgrade', '-r', 'requirements-bootstrap.lock'],
+        pip_install + ['-r', lock],
         [python, '-m', 'unittest', 'discover', '-s', 'tests', '-v'],
         [python, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onefile', '--windowed',
          '--name', 'QuarmPlus', '--icon', 'quarmplus.ico', '--version-file',
-         'windows_version_info.txt', '--add-data', 'quarmplus.ico;.',
+         'windows_version_info.txt', '--add-data', 'quarmplus.ico;.', '--add-data', 'quarmplus_art.png;.',
          '--recursive-copy-metadata', 'requests', '--recursive-copy-metadata', 'py7zr',
          '--copy-metadata', 'packaging', '--copy-metadata', 'psutil', 'QuarmPlus.py'],
     ]
@@ -37,6 +46,7 @@ def build():
     # Run the actual bundled EXE; successful compilation alone cannot catch
     # missing package metadata or modules. This mode performs no game writes.
     subprocess.run([str(output), '--self-test'], cwd=ROOT, check=True, timeout=60)
+    write_checksum(output)
     print('\nBuilt and passed startup self-test: %s' % output)
     print('Close EverQuest before updating files.')
 

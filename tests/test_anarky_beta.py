@@ -155,6 +155,7 @@ class BetaTests(unittest.TestCase):
 
     def test_private_stays_on_installed_version_and_never_downloads(self):
         app = self.app()
+        (self.game / 'zeal.asi').write_bytes(b'installed beta')
         app.ui_versions = {'Zeal': {'repo': beta.REPO, 'raw': TAG, 'variant': 'private'}}
         app.anarky_beta_tag = NEXT
         app.anarky_private_tag = NEXT
@@ -167,6 +168,7 @@ class BetaTests(unittest.TestCase):
 
     def test_standard_beta_follows_latest_and_stable_remains_default(self):
         app = self.app()
+        (self.game / 'zeal.asi').write_bytes(b'installed beta')
         app.anarky_beta_tag = NEXT
         app.ui_versions = {'Zeal': {'repo': beta.REPO, 'raw': TAG, 'variant': 'standard'}}
         app.select_default_zeal()
@@ -246,6 +248,7 @@ class BetaTests(unittest.TestCase):
 
     def test_standard_unpublished_newer_build_does_not_default_to_older_release(self):
         app = self.app()
+        (self.game / 'zeal.asi').write_bytes(b'installed beta')
         app.ui_versions = {'Zeal': {'repo': beta.REPO, 'raw': NEXT, 'variant': 'standard'}}
         app.select_default_zeal()
         self.assertEqual(app.selected_zeal_version.get(), 'Anarky Beta: ' + NEXT)
@@ -264,8 +267,8 @@ class BetaTests(unittest.TestCase):
         app.is_quarmtool_installed = lambda: True
         app.is_kaichofx_installed = lambda: False
         app.get_cached_version = lambda key, callback: {'full': ['v1.5.2']} if key == 'zeal_versions' else ['v1.1.8.1']
-        with patch.dict(NS, fetch_release=Mock(return_value={'tag_name': 'v1.2'})):
-            updates = app._check_all_updates()
+        app.refresh_quarmplus_versions = lambda: setattr(app, 'quarmplus_releases', [])
+        updates = app._check_all_updates()
         self.assertEqual(updates, ['Anarky Beta (Private) — newer internal build; install manually'])
         self.assertEqual(app.selected_zeal_version.get(), 'Anarky Beta (Private): ' + TAG)
 
