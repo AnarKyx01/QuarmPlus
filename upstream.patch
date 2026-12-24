@@ -1,0 +1,1460 @@
+--- upstream/QuarmPlus.py
++++ v1.0/QuarmPlus.py
+@@ -2,30 +2,44 @@
+ import os
+ import subprocess
+ import shutil
+-
+-# --- Auto-install missing dependencies on first run ---
++import webbrowser
++from quarmplus_instance import enforce_single_instance
++
++# Acquire before settings, dependency dialogs, or any addon/game operations.
++if __name__ == "__main__" and "--self-test" not in sys.argv:
++    enforce_single_instance()
++
++# Dependencies are installed at build/source setup time, never by a frozen EXE.
+ def _ensure_dependencies():
+-    required = {
+-        "requests": "requests",
+-        "py7zr": "py7zr",
+-        "packaging": "packaging",
+-        "psutil": "psutil",
+-    }
+     missing = []
+-    for import_name, pip_name in required.items():
++    for name in ('requests', 'py7zr', 'packaging', 'psutil'):
+         try:
+-            __import__(import_name)
++            __import__(name)
+         except ImportError:
+-            missing.append(pip_name)
++            missing.append(name)
++    if not missing:
++        from importlib.metadata import version as installed_version, PackageNotFoundError
++        from packaging.version import Version, InvalidVersion
++        for name, minimum in [('requests', '2.33.0'), ('py7zr', '1.1.3')]:
++            try:
++                if Version(installed_version(name)) < Version(minimum):
++                    missing.append(name + '>=' + minimum)
++            except (PackageNotFoundError, InvalidVersion):
++                missing.append(name + ' (missing or invalid package metadata)')
+     if missing:
+-        print(f"Installing missing packages: {', '.join(missing)}...")
+-        try:
+-            subprocess.check_call(
+-                [sys.executable, "-m", "pip", "install", "--quiet"] + missing,
+-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+-            print("Dependencies installed successfully.")
+-        except subprocess.CalledProcessError:
+-            subprocess.check_call([sys.executable, "-m", "pip", "install"] + missing)
++        message = 'Missing dependencies: ' + ', '.join(missing) + '. '
++        message += ('Rebuild this executable with all requirements.' if getattr(sys, 'frozen', False)
++                    else 'Install with: python -m pip install -r requirements.txt')
++        if '--self-test' not in sys.argv:
++            try:
++                from tkinter import messagebox
++                messagebox.showerror('Quarm+ cannot start', message)
++            except Exception:
++                if sys.stderr is not None:
++                    print(message, file=sys.stderr)
++        elif sys.stderr is not None:
++            print(message, file=sys.stderr)
++        raise SystemExit(1)
+ 
+ _ensure_dependencies()
+ 
+@@ -42,11 +56,26 @@
+ from datetime import datetime, timedelta
+ import re
+ from urllib.parse import urlparse, parse_qs
+-
+-settings_file = "settings.json"
+-APP_VERSION = "v0.3.3.1"
++import tempfile
++from pathlib import Path
++from quarmplus_support import (
++    canonical_release_tag, select_zip_asset, select_asset, fetch_release,
++    install_release_zip, install_files, extract_archive, unwrap_single_directory,
++    file_map, valid_folder, contained_path, data_directory, settings_paths, atomic_write,
++    load_settings as read_settings, normalized_version, release_is_newer,
++    SafeConfigParser, update_ini, ini_text, ini_bytes, write_log, exclusive_operation,
++    file_sha256, zeal_archive_sha256, zeal_binary_record,
++)
++
++# Build-time startup check: validate bundled imports and metadata without a GUI
++# or creating settings, logs, or changing game files.
++if __name__ == '__main__' and '--self-test' in sys.argv:
++    raise SystemExit(0)
++
++settings_file = str(settings_paths(__file__)[0])
++APP_VERSION = "v1.0"
+ CACHE_DURATION = 3600
+-ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "quarmplus.ico")
++ICON_FILE = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "quarmplus.ico")
+ 
+ # Set Windows taskbar icon to use Quarm+ identity instead of default Python
+ try:
+@@ -166,7 +195,7 @@
+         self.main_frame.pack(expand=True, fill="both")
+         tk.Label(self.main_frame, text="Advanced Configurator", fg="white", bg="black", font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(0, 10))
+         self.eqclient_path = os.path.join(zeal_dir, 'eqclient.ini')
+-        self.config = configparser.ConfigParser()
++        self.config = SafeConfigParser()
+         self.config.optionxform = str
+         if os.path.exists(self.eqclient_path):
+             self.config.read(self.eqclient_path)
+@@ -229,6 +258,7 @@
+         tk.Checkbutton(gpf, text="Combat Music", variable=self.combatmusic_var, fg="white", bg="black", selectcolor="black", activebackground="black", activeforeground="white", font=("Segoe UI", 10)).pack(anchor="w", pady=5)
+         self.nameplatedistance_var = tk.BooleanVar(value=self.config.getboolean('Defaults', 'EnableExtendedNameplateDistance', fallback=True))
+         tk.Checkbutton(gpf, text="Extended Nameplate Distance", variable=self.nameplatedistance_var, fg="white", bg="black", selectcolor="black", activebackground="black", activeforeground="white", font=("Segoe UI", 10)).pack(anchor="w", pady=5)
++        self._initial_fields = {k: v.get() for k, v in self.__dict__.items() if k.endswith("_var") and hasattr(v, "get")}
+         # Buttons
+         btf = tk.Frame(self.main_frame, bg="black"); btf.pack(pady=10)
+         tk.Button(btf, text="Save", command=self.save_config, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE").pack(side="left", padx=5)
+@@ -236,36 +266,45 @@
+ 
+     def save_config(self):
+         try:
+-            for s in ['VideoMode', 'Defaults', 'Options', 'EqwGeneral']:
+-                if not self.config.has_section(s): self.config.add_section(s)
+-            self.config['Defaults']['WindowedMode'] = str(self.windowed_var.get()).upper()
+-            self.config['EqwGeneral']['EnableGammaRamp'] = 'TRUE' if self.gamma_ramp_var.get() else 'FALSE'
+-            res = self.resolution_var.get().strip()
+-            if 'x' not in res: raise ValueError("Resolution must be WxH")
+-            w, h = res.split('x')
+-            if not (w.isdigit() and h.isdigit()): raise ValueError("Resolution must be numeric")
+-            self.config['VideoMode']['Width'] = w
+-            self.config['VideoMode']['Height'] = h
+-            self.config['VideoMode']['BitsPerPixel'] = self.bpp_var.get().strip()
+-            self.config['VideoMode']['RefreshRate'] = self.refresh_var.get().strip()
+-            for key in ['MaxFPS', 'MaxBGFPS', 'MaxMouseLookFPS']:
+-                self.config['Options'][key] = getattr(self, f"{key.lower()}_var").get().strip()
+-            self.config['Options']['NoFPSLimiter'] = '1' if self.no_fps_limit_var.get() else '0'
+-            self.config['Defaults']['TextureQuality'] = {v: k for k, v in self.texture_mapping.items()}.get(self.texture_var.get(), "3")
+-            self.config['Defaults']['UseUmbra'] = self.useumbra_var.get()
+-            mv = "TRUE" if self.models_var.get() == "Modern" else "FALSE"
+-            for s in ['UseLuclinHumanMale', 'UseLuclinHumanFemale', 'UseLuclinBarbarianMale', 'UseLuclinBarbarianFemale', 'UseLuclinEruditeMale', 'UseLuclinEruditeFemale', 'UseLuclinWoodElfMale', 'UseLuclinWoodElfFemale', 'UseLuclinHighElfMale', 'UseLuclinHighElfFemale', 'UseLuclinDarkElfMale', 'UseLuclinDarkElfFemale', 'UseLuclinHalfElfMale', 'UseLuclinHalfElfFemale', 'UseLuclinDwarfMale', 'UseLuclinDwarfFemale', 'UseLuclinTrollMale', 'UseLuclinTrollFemale', 'UseLuclinOgreMale', 'UseLuclinOgreFemale', 'UseLuclinHalflingMale', 'UseLuclinHalflingFemale', 'UseLuclinGnomeMale', 'UseLuclinGnomeFemale', 'UseLuclinIksarMale', 'UseLuclinIksarFemale', 'UseLuclinElementals', 'UseLuclinVahShirMale', 'UseLuclinVahShirFemale']:
+-                self.config['Defaults'][s] = mv
+-            self.config['Defaults']['NewUI'] = str(self.newui_var.get()).upper()
+-            self.config['Defaults']['OldUI'] = str(self.oldui_var.get()).upper()
+-            self.config['Defaults']['Log'] = str(self.log_var.get()).upper()
+-            self.config['Defaults']['AttackOnAssist'] = '1' if self.attackassist_var.get() else '0'
+-            self.config['Defaults']['CombatMusic'] = '1' if self.combatmusic_var.get() else '0'
+-            self.config['Defaults']['EnableExtendedNameplateDistance'] = '1' if self.nameplatedistance_var.get() else '0'
+-            with open(self.eqclient_path, 'w') as f: self.config.write(f)
+-            self.parent.log_message("Configuration saved", "green"); self.destroy()
+-        except Exception as e:
+-            self.parent.log_message(f"Error: {e}", "red")
++            changed = lambda name: getattr(self, name).get() != self._initial_fields.get(name)
++            changes = {}
++            direct = {
++                'windowed_var': ('Defaults', 'WindowedMode', lambda x: str(x).upper()),
++                'gamma_ramp_var': ('EqwGeneral', 'EnableGammaRamp', lambda x: str(x).upper()),
++                'no_fps_limit_var': ('Options', 'NoFPSLimiter', lambda x: '1' if x else '0'),
++                'texture_var': ('Defaults', 'TextureQuality', lambda x: {'Low':'1','Medium':'2','High':'3'}[x]),
++                'useumbra_var': ('Defaults', 'UseUmbra', str),
++                'newui_var': ('Defaults', 'NewUI', lambda x: str(x).upper()),
++                'oldui_var': ('Defaults', 'OldUI', lambda x: str(x).upper()),
++                'log_var': ('Defaults', 'Log', lambda x: str(x).upper()),
++                'attackassist_var': ('Defaults', 'AttackOnAssist', lambda x: '1' if x else '0'),
++                'combatmusic_var': ('Defaults', 'CombatMusic', lambda x: '1' if x else '0'),
++                'nameplatedistance_var': ('Defaults', 'EnableExtendedNameplateDistance', lambda x: '1' if x else '0')}
++            for name, (section, key, convert) in direct.items():
++                if changed(name): changes[(section, key)] = convert(getattr(self, name).get())
++            if changed('resolution_var'):
++                match = re.fullmatch(r'(\d+)\s*[xX]\s*(\d+)', self.resolution_var.get().strip())
++                if not match or any(not 16 <= int(v) <= 32768 for v in match.groups()):
++                    raise ValueError('Resolution must be a positive Width x Height.')
++                changes[('VideoMode', 'Width')], changes[('VideoMode', 'Height')] = match.groups()
++            for name, key, low, high in [('bpp_var','BitsPerPixel',16,32), ('refresh_var','RefreshRate',1,1000),
++                ('maxfps_var','MaxFPS',0,1000), ('maxbgfps_var','MaxBGFPS',0,1000), ('maxmouselookfps_var','MaxMouseLookFPS',0,1000)]:
++                if changed(name):
++                    value = getattr(self, name).get().strip()
++                    if not value.isdigit() or not low <= int(value) <= high or (name == 'bpp_var' and int(value) not in (16,24,32)):
++                        raise ValueError(f'{key} must be a valid number between {low} and {high}.')
++                    changes[('VideoMode' if name in ('bpp_var','refresh_var') else 'Options', key)] = value
++            if changed('models_var'):
++                enabled = 'TRUE' if self.models_var.get() == 'Modern' else 'FALSE'
++                races = ['Human','Barbarian','Erudite','WoodElf','HighElf','DarkElf','HalfElf','Dwarf','Troll','Ogre','Halfling','Gnome','Iksar','VahShir']
++                for race in races:
++                    for gender in ['Male','Female']: changes[('Defaults', 'UseLuclin' + race + gender)] = enabled
++                changes[('Defaults','UseLuclinElementals')] = enabled
++            if changes: update_ini(self.eqclient_path, changes)
++            self.parent.log_message('Configuration saved.' if changes else 'No settings changed.', 'green')
++            self.destroy()
++        except Exception as error:
++            self.parent.log_message(f'Configuration was not saved: {error}', 'red')
+ 
+ 
+ class ChangesDialog(tk.Toplevel):
+@@ -290,7 +329,7 @@
+ 
+     def __init__(self):
+         super().__init__()
+-        self.title(f"Quarm+ {APP_VERSION}")
++        self.title(f"Quarm+ {APP_VERSION} (Unofficial)")
+         self.configure(bg="black")
+         self.geometry("820x820")
+         self.resizable(False, False)
+@@ -302,6 +341,8 @@
+ 
+         self.zeal_update_button = self.quarmtool_update_button = self.patcher_button = self.quarmplus_update_button = self.kaichofx_button = self.pqcompanion_button = None
+         self.version_cache = {}
++        self.check_errors = []
++        self._operation_busy = False
+         self.zeal_versions = []
+         self.quarmtool_versions = []
+         self.selected_zeal_version = tk.StringVar(value="Latest")
+@@ -388,6 +429,7 @@
+         tk.Label(self.center_frame, text=ascii_art, font=('Courier New', 8), fg="lightgray", bg="black", justify=tk.LEFT).pack()
+         self.logger_label = tk.Label(self.center_frame, text="Initializing Quarm+...", fg="white", bg="black", font=("Segoe UI", 10), wraplength=420, justify="left")
+         self.logger_label.pack()
++        if getattr(self, "_settings_notice", None): self.log_message(self._settings_notice, "yellow")
+         self.status_label = tk.Label(self.center_frame, text="", fg="white", bg="black", font=("Segoe UI", 10), wraplength=420)
+         self.status_label.pack(pady=(5, 0))
+         self.progress_var = tk.DoubleVar()
+@@ -405,27 +447,31 @@
+         self.center_window_with_padding()
+         self.after(100, self.perform_initial_setup)
+ 
+-    def on_closing(self): self.save_settings(); self.destroy()
++    def on_closing(self):
++        if getattr(self, '_operation_busy', False):
++            self.log_message('Wait for the current operation before closing.', 'yellow')
++            return
++        self.save_settings()
++        self.destroy()
+     def log_message(self, msg, color="white"):
++        try: write_log(msg, color)
++        except OSError: pass
+         if hasattr(self, 'logger_label'): self.logger_label.config(text=msg, fg=color)
+-    def update_progress(self, v): self.progress_var.set(v); self.update()
++    def update_progress(self, v): self.progress_var.set(v); self.update_idletasks()
+     def center_window_with_padding(self):
+         self.update_idletasks(); w, h = self.winfo_width(), self.winfo_height()
+         self.geometry(f"{w}x{h}+{(self.winfo_screenwidth()-w)//2}+{(self.winfo_screenheight()-h)//2}")
+ 
+     # -- Settings --
+     def load_settings(self):
+-        defs = {"version": APP_VERSION, "zeal_dir": "", "quarmtool_dir": "", "pqcompanion_dir": "", "ui_versions": {}, "section_states": {}, "custom_uis": {}}
+-        if os.path.exists(settings_file):
+-            try:
+-                with open(settings_file) as f: ld = json.load(f)
+-                if ld.get("version") != APP_VERSION: return self.migrate_settings(ld, defs)
+-                for k, v in defs.items():
+-                    if k not in ld: ld[k] = v
+-                return ld
+-            except Exception:
+-                return defs
+-        return defs
++        defaults = {"QuarmPlus Version": APP_VERSION, "zeal_dir": "", "quarmtool_dir": "", "pqcompanion_dir": "", "ui_versions": {}, "section_states": {}, "custom_uis": {}}
++        _, legacy = settings_paths(__file__)
++        result, notice = read_settings(settings_file, defaults, legacy)
++        self._settings_notice = notice
++        migrated = self.migrate_settings(result, defaults)
++        if migrated != result:
++            atomic_write(settings_file, json.dumps(migrated, indent=4))
++        return migrated
+ 
+     def migrate_settings(self, old, defs):
+         m = defs.copy()
+@@ -433,16 +479,20 @@
+             if k in old: m[k] = old[k]
+         m.setdefault("custom_uis", {})
+         # Migrate "Install/Update" section state to "Addons"
+-        ss = m.get("section_states", {})
++        ss = dict(m.get("section_states", {}))
++        m["section_states"] = ss
+         if "Install/Update" in ss:
+             ss["Addons"] = ss.pop("Install/Update")
+-        m["version"] = APP_VERSION; return m
++        m["QuarmPlus Version"] = APP_VERSION; return m
+ 
+     def save_settings(self):
+         try:
+-            with open(settings_file, 'w') as f:
+-                json.dump({"version": APP_VERSION, "zeal_dir": self.zeal_dir.get(), "quarmtool_dir": self.quarmtool_dir.get(), "pqcompanion_dir": self.pqcompanion_dir.get(), "ui_versions": self.ui_versions, "section_states": self.section_states, "custom_uis": self.custom_uis}, f, indent=4)
+-        except Exception as e: self.log_message(f"Save error: {e}", "red")
++            value = {"QuarmPlus Version": APP_VERSION, "zeal_dir": self.zeal_dir.get(), "quarmtool_dir": self.quarmtool_dir.get(), "pqcompanion_dir": self.pqcompanion_dir.get(), "ui_versions": self.ui_versions, "section_states": self.section_states, "custom_uis": self.custom_uis}
++            atomic_write(settings_file, json.dumps(value, indent=4))
++            return True
++        except Exception as e:
++            self.log_message(f"Settings were not saved: {e}", 'red')
++            return False
+ 
+     # -- Startup --
+     def perform_initial_setup(self):
+@@ -450,74 +500,101 @@
+         self.update_zeal_button(); self.update_quarmtool_button(); self.update_quarmplus_button(); self.update_patcher_button(); self.update_kaichofx_button(); self.update_pqcompanion_button(); self.update_dir_buttons(); self.update_ui_selection()
+ 
+     def initialize_ui_versions(self):
+-        if not self.zeal_dir.get(): return
+-        for name, url in [("NillipussUI_1080p", "https://api.github.com/repos/NilliP/NillipussUI_1080p/releases/latest"), ("NillipussUI_1440p", "https://api.github.com/repos/NilliP/NillipussUI_1440p/releases/latest")]:
+-            if self.is_ui_installed(name, self.zeal_dir.get()) and name not in self.ui_versions:
+-                try: r = requests.get(url, timeout=5); r.raise_for_status(); raw = r.json().get("tag_name", "0.0.0")
+-                except Exception: raw = "0.0.0"
+-                self.ui_versions[name] = {"raw": raw, "normalized": self.normalize_version(raw)}
+-        self.save_settings()
++        self.refresh_zeal_binary_version()
++        # Existing files are not evidence of which remote release was installed.
++        for name in ['NillipussUI_1080p', 'NillipussUI_1440p']:
++            record = self.ui_versions.get(name)
++            if record and record.get('normalized') == '0.0.0':
++                self.ui_versions.pop(name, None)
+ 
+     def initial_version_check(self):
++        z = self.get_cached_version('zeal_versions', lambda: self.fetch_versions('CoastalRedwood/Zeal'))
++        self.zeal_versions = z['full']
++        self.refresh_zeal_binary_version(self.zeal_versions[0] if self.zeal_versions else None)
++        self.latest_full = self.zeal_versions[0] if self.zeal_versions else 'Unknown'
++        self.selected_zeal_version.set(self.latest_full)
++        self.quarmtool_versions = self.get_cached_version('quarmtool_versions', lambda: self.fetch_versions('EJWellman/QuarmTool'))
++        self.selected_quarmtool_version.set(self.quarmtool_versions[0] if self.quarmtool_versions else 'Unknown')
++        self.update_zeal_button(); self.update_quarmtool_button()
++
++    def check_for_updates_on_start(self):
++        self.check_and_install_updates()
++
++    def _check_all_updates(self):
++        self.check_errors = []
++        updates = []
++        for key, repo, name, installed in [
++            ('zeal_versions', 'CoastalRedwood/Zeal', 'Zeal', self.is_zeal_installed()),
++            ('quarmtool_versions', 'EJWellman/QuarmTool', 'QuarmTool', self.is_quarmtool_installed())]:
++            self.version_cache.pop(key, None)
++            value = self.get_cached_version(key, lambda repo=repo: self.fetch_versions(repo))
++            tags = value['full'] if name == 'Zeal' else value
++            if name == 'Zeal':
++                self.zeal_versions = tags; self.latest_full = tags[0] if tags else 'Unknown'
++                self.refresh_zeal_binary_version(tags[0] if tags else None)
++            else: self.quarmtool_versions = tags
++            if tags:
++                if name == 'Zeal' and installed and self.ui_versions.get(name, {}).get('detection') == 'unknown':
++                    self.check_errors.append('Zeal is installed, but its binary version could not be verified.')
++                elif not installed or release_is_newer(tags[0], self.ui_versions.get(name, {})):
++                    updates.append(name)
++                (self.selected_zeal_version if name == 'Zeal' else self.selected_quarmtool_version).set(tags[0])
++            elif not installed: updates.append(name)
+         try:
+-            zd = self.get_cached_version("zeal_versions", lambda: self.fetch_versions("CoastalRedwood/Zeal"))
+-            self.zeal_versions = zd["full"]; self.latest_full = zd["full"][0] if zd["full"] else "Unknown"
+-            cz = self.ui_versions.get("Zeal", {}).get("raw")
+-            self.selected_zeal_version.set(cz if self.is_zeal_installed() and cz else (self.latest_full if self.latest_full != "Unknown" else "Unknown"))
+-            self.quarmtool_versions = self.get_cached_version("quarmtool_versions", lambda: self.fetch_versions("EJWellman/QuarmTool"))
+-            cq = self.ui_versions.get("QuarmTool", {}).get("raw")
+-            self.selected_quarmtool_version.set(cq if self.is_quarmtool_installed() and cq else (self.quarmtool_versions[0] if self.quarmtool_versions else "Unknown"))
+-        except Exception as e: self.log_message(f"Version check error: {e}", "red")
+-        self.update_zeal_button(); self.update_quarmtool_button()
+-
+-    def check_for_updates_on_start(self):
+-        self.update_progress(0)
+-        try:
+-            ups = self._check_all_updates()
+-            self.log_message(("Update(s): " + ", ".join(ups) + "\nClick yellow buttons to update") if ups else "Up to date - Ready to play!", "#ADD8E6" if ups else "green")
+-        except Exception as e: self.log_message(f"Error: {e}", "red")
+-        finally: self.update_progress(100); self.update_zeal_button(); self.update_quarmtool_button(); self.update_quarmplus_button(); self.update_kaichofx_button(); self.update_pqcompanion_button()
+-
+-    def _check_all_updates(self):
+-        ups = []; self.version_cache.pop("zeal_versions", None); self.version_cache.pop("quarmtool_versions", None)
+-        if not self.is_zeal_installed():
+-            self.ui_versions.pop("Zeal", None); ups.append("Zeal")
+-        else:
+-            zd = self.get_cached_version("zeal_versions", lambda: self.fetch_versions("CoastalRedwood/Zeal"))
+-            self.zeal_versions = zd["full"]; self.latest_full = zd["full"][0] if zd["full"] else "Unknown"
+-            cn = self.ui_versions.get("Zeal", {}).get("normalized", "0.0.0")
+-            if self.latest_full != "Unknown" and version.parse(self.normalize_version(self.latest_full)) > version.parse(cn): ups.append("Zeal")
+-        if not self.is_quarmtool_installed():
+-            self.ui_versions.pop("QuarmTool", None); ups.append("QuarmTool")
+-        else:
+-            self.quarmtool_versions = self.get_cached_version("quarmtool_versions", lambda: self.fetch_versions("EJWellman/QuarmTool"))
+-            cn = self.ui_versions.get("QuarmTool", {}).get("normalized", "0.0.0")
+-            lq = self.quarmtool_versions[0] if self.quarmtool_versions else "Unknown"
+-            if lq != "Unknown" and version.parse(self.normalize_version(lq)) > version.parse(cn): ups.append("QuarmTool")
+-        try:
+-            r = requests.get("https://api.github.com/repos/blastlaster/QuarmPlus/releases/latest", timeout=5)
+-            if r.status_code == 200:
+-                lv = r.json()['tag_name']; self.quarmplus_version_var.set(lv)
+-                if version.parse(lv) > version.parse(APP_VERSION): ups.append("Quarm+")
+-        except Exception: pass
++            release = fetch_release(requests, 'blastlaster/QuarmPlus')
++            self.quarmplus_version_var.set(release['tag_name'])
++        except Exception as e: self.check_errors.append(str(e))
+         if self.is_kaichofx_installed():
+             try:
+-                r = requests.get("https://api.github.com/repos/IraLeePNG/KaichoFX_quarm_spellparticles/releases/latest", timeout=5)
+-                if r.status_code == 200:
+-                    lv = r.json().get('tag_name', '0.0.0'); ln = self.normalize_version(lv)
+-                    cn = self.ui_versions.get("KaichoFX", {}).get("normalized", "0.0.0")
+-                    if version.parse(ln) > version.parse(cn): ups.append("KaichoFX")
+-            except Exception: pass
+-        return ups
++                release = fetch_release(requests, 'IraLeePNG/KaichoFX_quarm_spellparticles')
++                self.version_cache['kaichofx'] = (release, time.time())
++                if release_is_newer(release['tag_name'], self.ui_versions.get('KaichoFX', {})): updates.append('KaichoFX')
++            except Exception as e: self.check_errors.append(str(e))
++        return updates
++
++    def refresh_zeal_binary_version(self, latest_tag=None):
++        binary = Path(self.zeal_dir.get()) / 'zeal.asi'
++        if not self.zeal_dir.get() or not binary.is_file():
++            return
++        old = self.ui_versions.get('Zeal', {})
++        try:
++            record = zeal_binary_record(binary, old)
++            if record['detection'] != 'binary_sha256' and latest_tag:
++                digest = file_sha256(binary)
++                key = (str(binary.resolve()), digest, latest_tag)
++                checked = getattr(self, '_zeal_binary_checks', set())
++                if key not in checked:
++                    # Read an official archive only; never install it during detection.
++                    release = fetch_release(requests, 'CoastalRedwood/Zeal', latest_tag)
++                    asset = select_zip_asset(release)
++                    with tempfile.TemporaryDirectory(prefix='quarmplus-zeal-verify-') as temporary:
++                        archive = self._download_asset(asset, temporary)
++                        expected = zeal_archive_sha256(archive)
++                    if file_sha256(binary) == expected:
++                        record.update(raw=release['tag_name'], normalized=self.normalize_version(release['tag_name']),
++                                      binary_sha256=expected, detection='binary_sha256')
++                    checked.add(key)
++                    self._zeal_binary_checks = checked
++            if record != old:
++                self.ui_versions['Zeal'] = record
++                self.save_settings()
++            if record['detection'] == 'settings_json':
++                self.log_message('Zeal binary version unverified; using the saved version record.', 'yellow')
++        except Exception as error:
++            if 'record' in locals() and record != old:
++                self.ui_versions['Zeal'] = record
++                self.save_settings()
++            self.log_message('Zeal binary verification unavailable; using locally detected or saved information: ' + str(error), 'yellow')
+ 
+     # -- Buttons --
+     def update_zeal_button(self):
+         if not self.zeal_update_button: return
+         zd = self.get_cached_version("zeal_versions", lambda: self.fetch_versions("CoastalRedwood/Zeal"))
+         lat = zd["full"][0] if zd["full"] else "Unknown"; ln = self.normalize_version(lat) if lat != "Unknown" else "0.0.0"
+-        sel = self.selected_zeal_version.get(); cur = self.ui_versions.get("Zeal", {}).get("raw", "Unknown"); cn = self.ui_versions.get("Zeal", {}).get("normalized", "0.0.0")
++        sel = self.selected_zeal_version.get(); cur = self.ui_versions.get("Zeal", {}).get("raw", "Unknown"); cn = self.normalize_version(cur)
+         if sel == "Latest": sel = lat; self.selected_zeal_version.set(sel)
+         if not self.is_zeal_installed(): self.zeal_update_button.config(text=f"Install Zeal ({sel})", bg="yellow", fg="black", activebackground="yellow")
++        elif cur == "Unknown": self.zeal_update_button.config(text="Zeal (version unknown)", bg="#0078D4", fg="white", activebackground="#106EBE")
+         elif sel in ("Unknown", "Loading...", ""): self.zeal_update_button.config(text="Zeal (?)", bg="#0078D4", fg="white", activebackground="#106EBE")
+         else:
+             sn = self.normalize_version(sel); sr, cr, lr = sel.lstrip("v"), cur.lstrip("v"), lat.lstrip("v")
+@@ -528,7 +605,7 @@
+ 
+     def update_quarmtool_button(self):
+         if not self.quarmtool_update_button: return
+-        sel = self.selected_quarmtool_version.get(); cur = self.ui_versions.get("QuarmTool", {}).get("raw", "Unknown"); cn = self.ui_versions.get("QuarmTool", {}).get("normalized", "0.0.0")
++        sel = self.selected_quarmtool_version.get(); cur = self.ui_versions.get("QuarmTool", {}).get("raw", "Unknown"); cn = self.normalize_version(cur)
+         lq = self.quarmtool_versions[0] if self.quarmtool_versions else "Unknown"; ln = self.normalize_version(lq) if lq != "Unknown" else "0.0.0"
+         if not self.is_quarmtool_installed():
+             if sel in ("Unknown", "Loading...", ""): sel = lq; self.selected_quarmtool_version.set(sel)
+@@ -542,10 +619,8 @@
+             else: self.quarmtool_update_button.config(text=f"Install QuarmTool ({sel})", bg="yellow", fg="black", activebackground="yellow")
+ 
+     def update_quarmplus_button(self):
+-        if not self.quarmplus_update_button: return
+-        lv = self.quarmplus_version_var.get()
+-        newer = lv not in ("Unknown", "") and version.parse(lv) > version.parse(APP_VERSION)
+-        self.quarmplus_update_button.config(text=f"Quarm+ ({APP_VERSION})" + ("" if newer else " \u2611"), bg="#FF4040" if newer else "#0078D4", fg="white", activebackground="#FF4040" if newer else "#106EBE")
++        if self.quarmplus_update_button:
++            self.quarmplus_update_button.config(text=f'Quarm+ {APP_VERSION} (Unofficial)', bg='#0078D4', fg='white')
+ 
+     def update_patcher_button(self):
+         if not self.patcher_button: return
+@@ -554,23 +629,11 @@
+ 
+     def update_kaichofx_button(self):
+         if not self.kaichofx_button: return
+-        if not self.is_kaichofx_installed():
+-            self.kaichofx_button.config(text="Install KaichoFX", bg="yellow", fg="black", activebackground="yellow")
+-        else:
+-            try:
+-                r = requests.get("https://api.github.com/repos/IraLeePNG/KaichoFX_quarm_spellparticles/releases/latest", timeout=5)
+-                if r.status_code == 200:
+-                    lv = r.json().get('tag_name', '0.0.0'); ln = self.normalize_version(lv)
+-                    cn = self.ui_versions.get("KaichoFX", {}).get("normalized", "0.0.0")
+-                    cr = self.ui_versions.get("KaichoFX", {}).get("raw", "Unknown")
+-                    if version.parse(ln) > version.parse(cn):
+-                        self.kaichofx_button.config(text=f"Update KaichoFX ({cr})", bg="yellow", fg="black", activebackground="yellow")
+-                    else:
+-                        self.kaichofx_button.config(text=f"KaichoFX ({cr}) \u2611", bg="#0078D4", fg="white", activebackground="#106EBE")
+-                    return
+-            except Exception: pass
+-            cr = self.ui_versions.get("KaichoFX", {}).get("raw", "Unknown")
+-            self.kaichofx_button.config(text=f"KaichoFX ({cr})", bg="#0078D4", fg="white", activebackground="#106EBE")
++        current = self.ui_versions.get('KaichoFX', {}).get('raw', 'Unknown')
++        cached = self.version_cache.get('kaichofx')
++        newer = bool(cached and release_is_newer(cached[0]['tag_name'], self.ui_versions.get('KaichoFX', {})))
++        text = 'Install KaichoFX' if not self.is_kaichofx_installed() else ('Update KaichoFX' if newer else f'KaichoFX ({current})')
++        self.kaichofx_button.config(text=text, bg='yellow' if newer else '#0078D4')
+ 
+     def update_pqcompanion_button(self):
+         if not self.pqcompanion_button: return
+@@ -578,15 +641,22 @@
+         self.pqcompanion_button.config(text="PQ Companion \u2611" if inst else "Install PQ Companion", fg="white", bg="#0078D4" if inst else "#FF4040", activebackground="#106EBE" if inst else "#FF4040")
+ 
+     def update_dir_buttons(self):
+-        if hasattr(self, 'dir_zeal_button'):
+-            ck = " \u2611" if self.zeal_dir.get() and os.path.exists(os.path.join(self.zeal_dir.get(), "eqgame.exe")) else ""
+-            self.dir_zeal_button.config(text=f"Select Zeal Directory{ck}")
+-        if hasattr(self, 'dir_quarmtool_button'):
+-            ck = " \u2611" if self.quarmtool_dir.get() and os.path.exists(os.path.join(self.quarmtool_dir.get(), "QuarmTool.exe")) else ""
+-            self.dir_quarmtool_button.config(text=f"Select QuarmTool Directory{ck}")
+-        if hasattr(self, 'dir_pqcompanion_button'):
+-            ck = " \u2611" if self.is_pqcompanion_installed() else ""
+-            self.dir_pqcompanion_button.config(text=f"Select PQ Companion{ck}")
++        entries = [
++            ('dir_zeal_button', 'Select Zeal Directory', self.zeal_dir.get(), 'eqgame.exe'),
++            ('dir_quarmtool_button', 'Select QuarmTool Directory', self.quarmtool_dir.get(), None),
++            ('dir_pqcompanion_button', 'Select PQ Companion', self.pqcompanion_dir.get(), None),
++        ]
++        for attribute, label, directory, required_file in entries:
++            button = getattr(self, attribute, None)
++            if button is None:
++                continue
++            selected = bool(directory and Path(directory).is_dir()
++                            and (required_file is None or (Path(directory) / required_file).is_file()))
++            button.config(text=label + (' \u2611' if selected else ''),
++                          bg='#0078D4' if selected else '#FFD700',
++                          fg='white' if selected else 'black',
++                          activebackground='#106EBE' if selected else '#FFE44D',
++                          activeforeground='white' if selected else 'black')
+ 
+     def update_ui_selection(self):
+         if "UI Selection" not in self.section_frames: return
+@@ -610,6 +680,41 @@
+             tk.Button(cf, text="\u26A0 Remove Incompatible UIs", command=self.remove_incompatible_uis, font=("Segoe UI", 9), fg="#FF6666", bg="#1A1A1A", activebackground="#333333", activeforeground="#FF4444").pack(fill=tk.X, pady=(2, 2))
+         self.log_message(cm, cc)
+ 
++    def open_addon_page(self, repository):
++        url = 'https://github.com/' + repository
++        try:
++            if webbrowser.open_new_tab(url):
++                self.log_message('Opened ' + url, 'green')
++            else:
++                self.log_message('Could not open your browser: ' + url, 'yellow')
++        except Exception as error:
++            self.log_message('Could not open ' + url + ': ' + str(error), 'red')
++
++    def addon_row(self, parent, repository):
++        # Preserve the sidebar footprint while reserving space for the globe.
++        row = tk.Frame(parent, bg='black', width=190, height=29)
++        row.pack(fill=tk.X, pady=2)
++        row.pack_propagate(False)
++        globe = tk.Canvas(row, width=26, height=27, bg='#0078D4',
++                          highlightthickness=0, cursor='hand2', takefocus=True)
++        globe.pack(side=tk.RIGHT, padx=(3, 0))
++        # Draw the globe so it does not depend on emoji fonts being installed.
++        globe.create_oval(5, 5, 21, 21, outline='white', width=1)
++        globe.create_oval(10, 5, 16, 21, outline='white', width=1)
++        globe.create_line(5, 13, 21, 13, fill='white')
++        globe.create_arc(5, 9, 21, 17, start=0, extent=180, outline='white', style=tk.ARC)
++        action = lambda event=None: self.open_addon_page(repository)
++        globe.bind('<Button-1>', action)
++        globe.bind('<Return>', action)
++        globe.bind('<space>', action)
++        globe.bind('<Enter>', lambda event: globe.configure(bg='#106EBE'))
++        globe.bind('<Leave>', lambda event: globe.configure(bg='#0078D4'))
++        globe.bind('<FocusIn>', lambda event: globe.configure(highlightthickness=1, highlightbackground='white'))
++        globe.bind('<FocusOut>', lambda event: globe.configure(highlightthickness=0))
++        content = tk.Frame(row, bg='black')
++        content.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
++        return content
++
+     # -- Sections --
+     def create_sections(self):
+         for w in self.left_frame.winfo_children(): w.destroy()
+@@ -627,7 +732,19 @@
+             self.section_frames[sn] = (hdr, cf)
+             for it in items:
+                 if len(it) == 3:
+-                    _, cmd, cid = it; ifr = tk.Frame(cf, bg="black"); ifr.pack(fill=tk.X, pady=2)
++                    _, cmd, cid = it
++                    if sn == 'Addons':
++                        repository = {
++                            'zeal_install_button': 'CoastalRedwood/Zeal',
++                            'quarmtool_install_button': 'EJWellman/QuarmTool',
++                            'pqcompanion_button': 'jasonsoprovich/pq-companion',
++                            'quarmplus_install_button': 'blastlaster/QuarmPlus',
++                            'patcher_button': 'blastlaster/pqdi4all',
++                            'kaichofx_button': 'IraLeePNG/KaichoFX_quarm_spellparticles',
++                        }[cid]
++                        ifr = self.addon_row(cf, repository)
++                    else:
++                        ifr = tk.Frame(cf, bg="black"); ifr.pack(fill=tk.X, pady=2)
+                     if cid == "dir_zeal":
+                         self.dir_zeal_button = tk.Button(ifr, text="Select Zeal Directory", command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE"); self.dir_zeal_button.pack(fill=tk.X)
+                     elif cid == "dir_quarmtool":
+@@ -636,22 +753,24 @@
+                         self.dir_pqcompanion_button = tk.Button(ifr, text="Select PQ Companion", command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE"); self.dir_pqcompanion_button.pack(fill=tk.X)
+                     elif cid == "zeal_install_button":
+                         zf = tk.Frame(ifr, bg="black"); zf.pack(fill=tk.X)
+-                        self.zeal_update_button = tk.Button(zf, text="Zeal (?)", command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE"); self.zeal_update_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
+-                        tk.Button(zf, text="\u25BC", command=lambda: self.show_version_dropdown("Zeal", zf), font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE", width=2).pack(side=tk.RIGHT)
++                        self.zeal_update_button = tk.Button(zf, text="Zeal (?)", command=cmd, width=1, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.zeal_update_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
++                        tk.Button(zf, text="\u25BC", command=lambda: self.show_version_dropdown("Zeal", zf), font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE", width=1, padx=1).pack(side=tk.RIGHT)
+                     elif cid == "quarmtool_install_button":
+                         qf = tk.Frame(ifr, bg="black"); qf.pack(fill=tk.X)
+-                        self.quarmtool_update_button = tk.Button(qf, text="QuarmTool (?)", command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE"); self.quarmtool_update_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
+-                        tk.Button(qf, text="\u25BC", command=lambda: self.show_version_dropdown("QuarmTool", qf), font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE", width=2).pack(side=tk.RIGHT)
++                        self.quarmtool_update_button = tk.Button(qf, text="QuarmTool (?)", command=cmd, width=1, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.quarmtool_update_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
++                        tk.Button(qf, text="\u25BC", command=lambda: self.show_version_dropdown("QuarmTool", qf), font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE", width=1, padx=1).pack(side=tk.RIGHT)
+                     elif cid == "pqcompanion_button":
+-                        self.pqcompanion_button = tk.Button(ifr, text="Install PQ Companion", command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE"); self.pqcompanion_button.pack(fill=tk.X)
++                        self.pqcompanion_button = tk.Button(ifr, text="Install PQ Companion", command=cmd, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.pqcompanion_button.pack(fill=tk.X)
+                     elif cid == "quarmplus_install_button":
+-                        self.quarmplus_update_button = tk.Button(ifr, text=f"Quarm+ ({APP_VERSION})", command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE"); self.quarmplus_update_button.pack(fill=tk.X)
++                        self.quarmplus_update_button = tk.Button(ifr, text=f"Quarm+ ({APP_VERSION})", command=cmd, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.quarmplus_update_button.pack(fill=tk.X)
+                     elif cid == "patcher_button":
+-                        self.patcher_button = tk.Button(ifr, text="Install Quarm Patcher", command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE"); self.patcher_button.pack(fill=tk.X)
++                        self.patcher_button = tk.Button(ifr, text="Install Quarm Patcher", command=cmd, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.patcher_button.pack(fill=tk.X)
+                     elif cid == "kaichofx_button":
+-                        self.kaichofx_button = tk.Button(ifr, text="Install KaichoFX", command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE"); self.kaichofx_button.pack(fill=tk.X)
++                        self.kaichofx_button = tk.Button(ifr, text="Install KaichoFX", command=cmd, font=("Segoe UI", 9), fg="white", bg="#0078D4", activebackground="#106EBE"); self.kaichofx_button.pack(fill=tk.X)
+                 else:
+                     lb, cmd = it; tk.Button(cf, text=lb, command=cmd, font=("Segoe UI", 10), fg="white", bg="#0078D4", activebackground="#106EBE").pack(fill=tk.X, pady=2)
++
++        self.update_dir_buttons()
+ 
+     def toggle_section(self, n):
+         h, cf = self.section_frames[n]; cur = self.section_states.get(n, True); nw = not cur; self.section_states[n] = nw
+@@ -670,25 +789,38 @@
+             b = pf.winfo_children()[-1]; m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+         except tk.TclError: pass
+ 
++    @exclusive_operation
+     def select_version(self, app, v):
+         (self.selected_zeal_version if app == "Zeal" else self.selected_quarmtool_version).set(v)
+         (self.update_zeal_button if app == "Zeal" else self.update_quarmtool_button)()
+ 
+     # -- Directory (triggers version check) --
++    @exclusive_operation
+     def select_zeal_dir(self):
+-        d = filedialog.askdirectory(title="Select Zeal Directory")
+-        if d:
+-            self.zeal_dir.set(d); self.save_settings()
+-            self.log_message(f"Zeal dir: {d}", "green" if os.path.exists(os.path.join(d, "eqgame.exe")) else "yellow")
+-            self.version_cache.pop("zeal_versions", None); self.initial_version_check()
+-            self.update_zeal_button(); self.update_patcher_button(); self.update_kaichofx_button(); self.update_dir_buttons(); self.update_ui_selection()
+-
++        folder = filedialog.askdirectory(title='Select EverQuest game folder')
++        if not folder: return
++        path = Path(folder).resolve()
++        if not (path / 'eqgame.exe').is_file(): raise ValueError('That folder does not contain eqgame.exe.')
++        if str(path) != self.zeal_dir.get():
++            # Local versions cannot be inferred for a different installation.
++            self.ui_versions = {k: v for k, v in self.ui_versions.items() if k == 'QuarmTool'}
++            self.zeal_dir.set(str(path))
++        self.save_settings(); self.version_cache.pop('zeal_versions', None)
++        self.update_dir_buttons()
++        self.initial_version_check(); self.update_patcher_button(); self.update_kaichofx_button(); self.update_dir_buttons(); self.update_ui_selection()
++
++    @exclusive_operation
+     def select_quarmtool_dir(self):
+-        d = filedialog.askdirectory(title="Select QuarmTool Directory")
+-        if d:
+-            self.quarmtool_dir.set(d); self.save_settings(); self.log_message(f"QuarmTool dir: {d}", "green")
+-            self.version_cache.pop("quarmtool_versions", None); self.initial_version_check(); self.update_quarmtool_button(); self.update_dir_buttons()
+-
++        folder = filedialog.askdirectory(title='Select QuarmTool directory')
++        if not folder: return
++        path = str(Path(folder).resolve())
++        if path != self.quarmtool_dir.get(): self.ui_versions.pop('QuarmTool', None)
++        self.quarmtool_dir.set(path); self.save_settings()
++        self.version_cache.pop('quarmtool_versions', None)
++        self.update_dir_buttons()
++        self.initial_version_check(); self.update_dir_buttons()
++
++    @exclusive_operation
+     def select_pqcompanion_dir(self):
+         d = filedialog.askdirectory(title="Select PQ Companion Directory")
+         if d:
+@@ -707,7 +839,7 @@
+         if not d: self.log_message("Set QuarmTool directory.", "red"); return
+         p = os.path.join(d, "QuarmTool.exe")
+         if not os.path.exists(p): self.log_message("QuarmTool.exe not found.", "red"); return
+-        try: subprocess.Popen(p, cwd=d); self.log_message("Started QuarmTool", "green")
++        try: subprocess.Popen([p], cwd=d); self.log_message("Started QuarmTool", "green")
+         except Exception as e: self.log_message(str(e), "red")
+ 
+     def run_project_quarm(self):
+@@ -715,7 +847,7 @@
+         if not d: self.log_message("Set Zeal directory.", "red"); return
+         p = os.path.join(d, "eqgame.exe")
+         if not os.path.exists(p): self.log_message("eqgame.exe not found.", "red"); return
+-        try: subprocess.Popen(p, cwd=d); self.log_message("Started Project Quarm", "green")
++        try: subprocess.Popen([p], cwd=d); self.log_message("Started Project Quarm", "green")
+         except Exception as e: self.log_message(str(e), "red")
+ 
+     def run_quarm_patcher(self):
+@@ -723,7 +855,7 @@
+         if not d: self.log_message("Set Zeal directory.", "red"); return
+         p = os.path.join(d, "eqemupatcher.exe")
+         if not os.path.exists(p): self.log_message("Patcher not installed.", "red"); return
+-        try: subprocess.Popen(p, cwd=d, creationflags=subprocess.CREATE_NO_WINDOW); self.log_message("Started Patcher", "green")
++        try: subprocess.Popen([p], cwd=d, creationflags=subprocess.CREATE_NO_WINDOW); self.log_message("Started Patcher", "green")
+         except Exception as e: self.log_message(str(e), "red")
+ 
+     def run_pq_companion(self):
+@@ -731,175 +863,113 @@
+         if not d: self.log_message("Set PQ Companion directory.", "red"); return
+         p = os.path.join(d, "PQ Companion.exe")
+         if not os.path.exists(p): self.log_message("PQ Companion.exe not found.", "red"); return
+-        try: subprocess.Popen(p, cwd=d); self.log_message("Started PQ Companion", "green")
++        try: subprocess.Popen([p], cwd=d); self.log_message("Started PQ Companion", "green")
+         except Exception as e: self.log_message(str(e), "red")
+ 
+     # -- Updates --
++    @exclusive_operation
+     def check_and_install_updates(self):
+-        self.log_message("Checking for updates..."); self.update_progress(0)
++        self.log_message('Checking for updates...'); self.update_progress(0)
+         try:
+-            ups = self._check_all_updates()
+-            self.log_message(("Update(s): " + ", ".join(ups) + " - Click yellow buttons.") if ups else "All up to date!", "#ADD8E6" if ups else "green")
+-        except Exception as e: self.log_message(str(e), "red")
+-        finally: self.update_progress(100); self.update_zeal_button(); self.update_quarmtool_button(); self.update_quarmplus_button(); self.update_patcher_button(); self.update_kaichofx_button(); self.update_pqcompanion_button(); self.update_dir_buttons(); self.update_ui_selection()
+-
++            updates = self._check_all_updates()
++            message = ('Updates available: ' + ', '.join(updates)) if updates else 'No newer releases found.'
++            if self.check_errors:
++                self.log_message(message + ' Some checks failed: ' + '; '.join(self.check_errors), 'yellow')
++            else: self.log_message(message, '#ADD8E6' if updates else 'green')
++        except Exception as e: self.log_message(f'Update check failed: {e}', 'red')
++        finally:
++            self.update_progress(100); self.update_zeal_button(); self.update_quarmtool_button(); self.update_quarmplus_button(); self.update_patcher_button(); self.update_kaichofx_button(); self.update_pqcompanion_button(); self.update_dir_buttons(); self.update_ui_selection()
++
++    @exclusive_operation
+     def update_zeal(self):
+-        zd = self.zeal_dir.get()
+-        if not zd: self.log_message("Set Zeal directory.", "red"); return
+-        sel = self.selected_zeal_version.get()
+-        if sel in ("Unknown", "Loading...", ""): self.log_message("Unknown version.", "red"); return
+-        if not self.is_zeal_installed(): self.ui_versions.pop("Zeal", None)
+-        self.log_message(f"Installing Zeal {sel}..."); self.update_progress(0)
+-        if self.check_and_update("Zeal", sel, "CoastalRedwood/Zeal", zd) and self.is_zeal_installed():
+-            r = sel.lstrip("v"); self.ui_versions["Zeal"] = {"normalized": self.normalize_version(sel), "raw": r}; self.selected_zeal_version.set(r); self.save_settings(); self.log_message(f"Updated Zeal to {sel}", "green")
+-        else: self.log_message("Zeal update failed.", "red")
++        folder = self.zeal_dir.get(); selected = self.selected_zeal_version.get()
++        if not folder: self.log_message('Set Zeal directory.', 'red'); return
++        if selected in ('Unknown', 'Loading...', ''): self.log_message('Select a release after a successful update check.', 'red'); return
++        if self.check_and_update('Zeal', selected, 'CoastalRedwood/Zeal', folder):
++            tag = self.last_installed_tag
++            self.ui_versions['Zeal'] = {'raw': tag, 'normalized': self.normalize_version(tag),
++                                        'binary_sha256': file_sha256(Path(folder) / 'zeal.asi'),
++                                        'detection': 'binary_sha256'}
++            self.selected_zeal_version.set(tag)
++            if self.save_settings(): self.log_message(f'Updated Zeal to {tag}', 'green')
++        else: self.log_message('Zeal update failed: ' + self.last_update_error, 'red')
+         self.update_progress(100); self.update_zeal_button()
+ 
++    @exclusive_operation
+     def update_quarmtool(self):
+-        d = self.quarmtool_dir.get()
+-        if not d: self.log_message("Set QuarmTool directory.", "red"); return
+-        sel = self.selected_quarmtool_version.get()
+-        if sel in ("Unknown", "Loading...", ""): self.log_message("Unknown version.", "red"); return
+-        if not self.is_quarmtool_installed(): self.ui_versions.pop("QuarmTool", None)
+-        self.log_message(f"Installing QuarmTool {sel}..."); self.update_progress(0)
+-        if self.check_and_update("QuarmTool", sel, "EJWellman/QuarmTool", d):
+-            r = sel.lstrip("v"); self.ui_versions["QuarmTool"] = {"normalized": self.normalize_version(sel), "raw": r}; self.selected_quarmtool_version.set(r); self.save_settings(); self.log_message(f"Updated QuarmTool to {sel}", "green")
+-        else: self.log_message("QuarmTool update failed.", "yellow")
++        folder = self.quarmtool_dir.get(); selected = self.selected_quarmtool_version.get()
++        if not folder: self.log_message('Set QuarmTool directory.', 'red'); return
++        if selected in ('Unknown', 'Loading...', ''): self.log_message('Select a QuarmTool release.', 'red'); return
++        if self.check_and_update('QuarmTool', selected, 'EJWellman/QuarmTool', folder):
++            tag = self.last_installed_tag
++            self.ui_versions['QuarmTool'] = {'raw': tag, 'normalized': self.normalize_version(tag)}
++            self.selected_quarmtool_version.set(tag)
++            if self.save_settings(): self.log_message(f'Updated QuarmTool to {tag}', 'green')
++        else: self.log_message('QuarmTool update failed: ' + self.last_update_error, 'red')
+         self.update_progress(100); self.update_quarmtool_button()
+ 
+     def update_quarmplus(self):
+         self.clipboard_clear(); self.clipboard_append("https://github.com/blastlaster/QuarmPlus/releases/latest")
+-        self.log_message("Quarm+ URL copied! Download newest .exe and replace.", "green")
+-
++        self.log_message("Upstream Quarm+ URL copied. Its releases are separate from this unofficial v1.0.", "green")
++
++    @exclusive_operation
+     def install_quarm_patcher(self):
+-        zd = self.zeal_dir.get()
+-        if not zd: self.log_message("Set Zeal directory.", "red"); return
+-        if not os.path.exists(os.path.join(zd, "eqgame.exe")): CustomMessageBox(self, "Error", "Not an EQ directory."); return
+-        if self.is_quarm_patcher_installed(): self.log_message("Already installed.", "green"); return
+-        self.log_message("Installing Patcher..."); self.update_progress(0)
+-        try:
+-            dp = os.path.join(zd, "patcher.zip")
+-            if self.download_with_retry("https://github.com/blastlaster/pqdi4all/releases/download/0.2/QuarmPatcher.zip", dp):
+-                with zipfile.ZipFile(dp, 'r') as z: z.extractall(zd)
+-                os.remove(dp); self.log_message("Patcher installed", "green")
+-        except Exception as e: self.log_message(str(e), "red")
+-        finally: self.update_patcher_button(); self.update_progress(100)
++        folder = self._require_game_directory()
++        asset = {'name': 'QuarmPatcher.zip', 'browser_download_url': 'https://github.com/blastlaster/pqdi4all/releases/download/0.2/QuarmPatcher.zip'}
++        with tempfile.TemporaryDirectory(prefix='quarmplus-patcher-') as temp:
++            archive = self._download_asset(asset, temp)
++            install_release_zip(archive, folder, 'Patcher')
++        self.log_message('Quarm Patcher installed. Existing installs can be repaired with this button.', 'green')
++        self.update_patcher_button(); self.update_progress(100)
+ 
+     def install_pqcompanion(self):
+         self.clipboard_clear(); self.clipboard_append("https://github.com/jasonsoprovich/pq-companion/releases/latest")
+         self.log_message("PQ Companion URL copied! Download the latest .exe installer and run it.", "green")
+ 
++    @exclusive_operation
+     def install_kaichofx(self):
+-        zd = self.zeal_dir.get()
+-        if not zd: self.log_message("Set Zeal directory.", "red"); return
+-        if not os.path.exists(os.path.join(zd, "eqgame.exe")): CustomMessageBox(self, "Error", "Not an EQ directory."); return
+-        self.log_message("Checking KaichoFX..."); self.update_progress(0)
+-        try:
+-            r = requests.get("https://api.github.com/repos/IraLeePNG/KaichoFX_quarm_spellparticles/releases/latest", timeout=10)
+-            if r.status_code != 200: self.log_message(f"Fetch failed: {r.status_code}", "red"); return
+-            rd = r.json(); lr = rd.get("tag_name", "0.0.0"); ln = self.normalize_version(lr)
+-            cn = self.ui_versions.get("KaichoFX", {}).get("normalized", "0.0.0")
+-            if self.is_kaichofx_installed() and version.parse(ln) <= version.parse(cn):
+-                self.log_message("KaichoFX is up to date.", "green"); self.update_progress(100); return
+-            assets = rd.get('assets', [])
+-            if not assets: self.log_message("No release assets found.", "red"); return
+-            dl_url = None
+-            for a in assets:
+-                an = a.get('name', '').lower()
+-                if an.endswith('.zip') or an.endswith('.7z'): dl_url = a['browser_download_url']; break
+-            if not dl_url: dl_url = assets[0]['browser_download_url']
+-            ext = ".7z" if dl_url.lower().endswith('.7z') else ".zip"
+-            dp = os.path.join(zd, f"kaichofx_download{ext}")
+-            self.log_message("Downloading KaichoFX...")
+-            if not self.download_with_retry(dl_url, dp): self.log_message("Download failed.", "red"); return
+-            # Backup existing SpellEffects folder
+-            se_path = os.path.join(zd, "SpellEffects")
+-            if os.path.isdir(se_path):
+-                ts = datetime.now().strftime("%m%d%y%H%M%S")
+-                backup_name = f"SpellEffects-{ts}"
+-                backup_path = os.path.join(zd, backup_name)
+-                self.log_message(f"Backing up SpellEffects to {backup_name}...")
+-                shutil.move(se_path, backup_path)
+-            # Create fresh SpellEffects folder
+-            os.makedirs(se_path, exist_ok=True)
+-            # Extract into SpellEffects
+-            self.log_message("Extracting KaichoFX...")
+-            tmp = os.path.join(zd, "tmp_kaichofx"); os.makedirs(tmp, exist_ok=True)
+-            try:
+-                if ext == ".7z":
+-                    with py7zr.SevenZipFile(dp, 'r') as z: z.extractall(tmp)
+-                else:
+-                    with zipfile.ZipFile(dp, 'r') as z: z.extractall(tmp)
+-            except Exception as e:
+-                self.log_message(f"Extract error: {e}", "red"); shutil.rmtree(tmp, True)
+-                if os.path.exists(dp): os.remove(dp)
+-                return
+-            # Move extracted contents into SpellEffects
+-            items = os.listdir(tmp)
+-            if len(items) == 1 and os.path.isdir(os.path.join(tmp, items[0])):
+-                src = os.path.join(tmp, items[0])
+-                for f in os.listdir(src): shutil.move(os.path.join(src, f), os.path.join(se_path, f))
+-            else:
+-                for f in items: shutil.move(os.path.join(tmp, f), os.path.join(se_path, f))
+-            shutil.rmtree(tmp, True)
+-            if os.path.exists(dp): os.remove(dp)
+-            # Modify eqclient.ini: [Defaults] ShowSpellEffects=1
+-            ep = os.path.join(zd, 'eqclient.ini')
+-            ec = configparser.ConfigParser(); ec.optionxform = str
+-            if os.path.exists(ep): ec.read(ep)
+-            if not ec.has_section('Defaults'): ec.add_section('Defaults')
+-            ec.set('Defaults', 'ShowSpellEffects', '1')
+-            with open(ep, 'w') as f: ec.write(f)
+-            # Modify zeal.ini: [SpellEffects] DisableSprites=TRUE, BardEffects=2
+-            zp = os.path.join(zd, 'Zeal.ini')
+-            zc = configparser.ConfigParser(); zc.optionxform = str
+-            if os.path.exists(zp): zc.read(zp)
+-            if not zc.has_section('SpellEffects'): zc.add_section('SpellEffects')
+-            zc.set('SpellEffects', 'DisableSprites', 'TRUE')
+-            zc.set('SpellEffects', 'BardEffects', '2')
+-            with open(zp, 'w') as f: zc.write(f)
+-            # Track version
+-            self.ui_versions["KaichoFX"] = {"raw": lr, "normalized": ln}
+-            self.save_settings(); self.log_message(f"KaichoFX installed ({lr})", "green")
+-        except Exception as e: self.log_message(f"Error: {e}", "red")
+-        finally: self.update_kaichofx_button(); self.update_progress(100)
++        folder = self._require_game_directory()
++        release = fetch_release(requests, 'IraLeePNG/KaichoFX_quarm_spellparticles')
++        asset = select_asset(release, ('.zip', '.7z'))
++        with tempfile.TemporaryDirectory(prefix='quarmplus-effects-') as temp:
++            temp = Path(temp)
++            archive = self._download_asset(asset, temp)
++            root = unwrap_single_directory(extract_archive(archive, temp / 'stage'))
++            if (root / 'SpellEffects').is_dir(): root = root / 'SpellEffects'
++            plan = file_map(root, Path('SpellEffects'))
++            for filename, changes in [('eqclient.ini', {('Defaults', 'ShowSpellEffects'): '1'}),
++                ('Zeal.ini', {('SpellEffects', 'DisableSprites'): 'TRUE', ('SpellEffects', 'BardEffects'): '2'})]:
++                staged = temp / ('updated-' + filename)
++                staged.write_bytes(ini_bytes(folder / filename, changes))
++                plan[Path(filename)] = staged
++            install_files(folder, plan)
++        self.ui_versions['KaichoFX'] = {'raw': release['tag_name'], 'normalized': self.normalize_version(release['tag_name'])}
++        if self.save_settings(): self.log_message(f'Installed KaichoFX ({release["tag_name"]})', 'green')
++        self.update_kaichofx_button(); self.update_progress(100)
+ 
+     # -- Built-in UI --
++    @exclusive_operation
+     def install_ui_files_for_update(self, name):
+-        zd = self.zeal_dir.get()
+-        if not zd: self.log_message("Set Zeal directory.", "red"); return
+-        urls = {"NillipussUI_1080p": "https://api.github.com/repos/NilliP/NillipussUI_1080p/releases/latest", "NillipussUI_1440p": "https://api.github.com/repos/NilliP/NillipussUI_1440p/releases/latest"}
+-        if name not in urls: return
+-        self.log_message(f"Checking {name}..."); self.update_progress(0)
+-        try:
+-            uifiles = os.path.join(zd, "uifiles"); os.makedirs(uifiles, exist_ok=True)
+-            r = requests.get(urls[name], timeout=5); r.raise_for_status(); rd = r.json()
+-            dl = rd['assets'][0]['browser_download_url']; lr = rd.get("tag_name", "0.0.0"); ln = self.normalize_version(lr)
+-            cn = self.ui_versions.get(name, {}).get("normalized", "0.0.0")
+-            if self.is_ui_installed(name, zd) and version.parse(ln) <= version.parse(cn): self.log_message(f"{name} up to date.", "green"); self.update_progress(100); return
+-            dp = os.path.join(uifiles, f"{name}.zip")
+-            if self.download_with_retry(dl, dp):
+-                tmp = os.path.join(zd, "uifiles_temp"); os.makedirs(tmp, exist_ok=True)
+-                with zipfile.ZipFile(dp, 'r') as z: z.extractall(tmp)
+-                items = os.listdir(tmp)
+-                if items:
+-                    src = os.path.join(tmp, items[0])
+-                    folder = items[0] if os.path.isdir(src) else name
+-                    tgt = os.path.join(uifiles, folder)
+-                    if os.path.exists(tgt): shutil.rmtree(tgt)
+-                    shutil.move(src if os.path.isdir(src) else tmp, tgt)
+-                shutil.rmtree(tmp, ignore_errors=True); os.remove(dp)
+-                self.ui_versions[name] = {"raw": lr, "normalized": ln}; self.log_message(f"Updated {name}", "green")
+-            self.delete_equi_options_window(zd); self.save_settings(); self.update_ui_selection()
+-        except Exception as e: self.log_message(f"Error: {e}", "red")
+-        finally: self.update_progress(100)
++        self._require_game_directory()
++        repos = {'NillipussUI_1080p': 'NilliP/NillipussUI_1080p', 'NillipussUI_1440p': 'NilliP/NillipussUI_1440p'}
++        if name not in repos: raise ValueError('Unknown built-in UI.')
++        release = fetch_release(requests, repos[name])
++        asset = select_asset(release, ('.zip', '.7z'))
++        with tempfile.TemporaryDirectory(prefix='quarmplus-ui-') as temp:
++            archive = self._download_asset(asset, temp)
++            folders = self._install_ui_archive(archive, name, Path(temp), custom=False)
++        self.ui_versions[name] = {'raw': release['tag_name'], 'normalized': self.normalize_version(release['tag_name']), 'folders': folders}
++        if self.save_settings(): self.log_message(f'Installed {name} ({release["tag_name"]})', 'green')
++        self.update_ui_selection(); self.update_progress(100)
+ 
+     # -- Custom UI --
++    @exclusive_operation
+     def add_custom_ui_dialog(self):
+         dlg = AddCustomUIDialog(self); self.wait_window(dlg)
+         if not dlg.result: return
+         info = self._parse_custom_ui_url(dlg.result["url"], dlg.result["name"])
+         if not info: self.log_message("Could not parse URL.", "red"); return
++        valid_folder(info["name"])
+         self.custom_uis[info["name"]] = {"url": info["url"], "type": info["type"], "repo": info.get("repo", ""), "folder": info["name"]}
+         self.save_settings(); self.log_message(f"Added: {info['name']}", "green"); self.update_ui_selection()
+ 
+@@ -924,80 +994,65 @@
+         return None
+ 
+     @staticmethod
+-    def _ext_from_filename(fn): return "7z" if fn.lower().endswith('.7z') else "zip"
++    def _ext_from_filename(filename):
++        return '7z' if urlparse(filename).path.lower().endswith('.7z') else 'zip'
+     @staticmethod
+     def _name_from_filename(fn):
+         n = os.path.splitext(fn)[0]; return re.sub(r'[-_]?(latest|release|final)$', '', n, flags=re.IGNORECASE).strip('-_ ') or "CustomUI"
+     def _name_from_url(self, url): return self._name_from_filename(os.path.basename(urlparse(url).path))
+ 
+-    def _is_custom_ui_installed(self, cn):
+-        zd = self.zeal_dir.get()
+-        if not zd or cn not in self.custom_uis: return False
+-        f = self.custom_uis[cn].get("folder", cn); p = os.path.join(zd, "uifiles", f)
+-        return os.path.isdir(p) and bool(os.listdir(p))
+-
+-    def install_custom_ui(self, cn):
+-        zd = self.zeal_dir.get()
+-        if not zd: self.log_message("Set Zeal directory.", "red"); return
+-        if cn not in self.custom_uis: return
+-        info = self.custom_uis[cn]; self.log_message(f"Installing {cn}..."); self.update_progress(0)
++    def _is_custom_ui_installed(self, name):
++        if not self.zeal_dir.get() or name not in self.custom_uis: return False
+         try:
+-            uifiles = os.path.join(zd, "uifiles"); os.makedirs(uifiles, exist_ok=True)
+-            dl_url = info["url"]; ext = ".zip"
+-            if info["type"] == "github":
+-                r = requests.get(dl_url, timeout=10)
+-                if r.status_code != 200: self.log_message(f"Fetch failed: {r.status_code}", "red"); return
+-                rd = r.json(); assets = rd.get('assets', [])
+-                if not assets: self.log_message("No assets.", "red"); return
+-                ch = None
+-                for a in assets:
+-                    an = a.get('name', '').lower()
+-                    if an.endswith('.zip') or an.endswith('.7z'): ch = a; ext = ".7z" if an.endswith('.7z') else ".zip"; break
+-                if not ch: ch = assets[0]
+-                dl_url = ch['browser_download_url']
+-                lr = rd.get("tag_name", "0.0.0"); ln = self.normalize_version(lr)
+-                cn2 = self.ui_versions.get(cn, {}).get("normalized", "0.0.0")
+-                if self._is_custom_ui_installed(cn) and version.parse(ln) <= version.parse(cn2): self.log_message(f"{cn} up to date.", "green"); self.update_progress(100); return
+-                self.ui_versions[cn] = {"raw": lr, "normalized": ln}
+-            elif info["type"] == "direct_7z": ext = ".7z"
+-            elif info["type"] == "eqinterface": ext = ".zip"
+-            dlf = os.path.join(uifiles, f"_dl_{cn}{ext}")
+-            if not self.download_with_retry(dl_url, dlf): self.log_message(f"Download failed.", "red"); return
+-            self.log_message(f"Extracting {cn}...")
+-            tmp = os.path.join(zd, "uifiles_tmp_custom"); os.makedirs(tmp, exist_ok=True)
+-            try:
+-                if ext == ".7z":
+-                    with py7zr.SevenZipFile(dlf, 'r') as z: z.extractall(tmp)
+-                else:
+-                    with zipfile.ZipFile(dlf, 'r') as z: z.extractall(tmp)
+-            except Exception as e:
+-                self.log_message(f"Extract error: {e}", "red"); shutil.rmtree(tmp, ignore_errors=True)
+-                if os.path.exists(dlf): os.remove(dlf); return
+-            items = os.listdir(tmp)
+-            if items and len(items) == 1 and os.path.isdir(os.path.join(tmp, items[0])):
+-                folder_name = items[0]; source = os.path.join(tmp, items[0])
+-            else:
+-                folder_name = cn; source = tmp
+-            info["folder"] = folder_name
+-            tgt = os.path.join(uifiles, folder_name)
+-            if os.path.exists(tgt): shutil.rmtree(tgt)
+-            shutil.move(source, tgt); shutil.rmtree(tmp, ignore_errors=True)
+-            if os.path.exists(dlf): os.remove(dlf)
+-            if info["type"] != "github" and cn not in self.ui_versions: self.ui_versions[cn] = {"raw": "1.0.0", "normalized": "1.0.0"}
+-            self.save_settings(); self.update_progress(100); self.log_message(f"Installed {cn}", "green"); self.update_ui_selection()
+-        except Exception as e: self.log_message(f"Error: {e}", "red")
+-
+-    def edit_custom_ui_path(self, cn):
+-        if cn not in self.custom_uis: return
+-        info = self.custom_uis[cn]; cf = info.get("folder", cn)
+-        dlg = EditUIPathDialog(self, cn, cf); self.wait_window(dlg)
+-        if dlg.result and dlg.result != cf:
+-            zd = self.zeal_dir.get()
+-            if zd:
+-                op = os.path.join(zd, "uifiles", cf); np = os.path.join(zd, "uifiles", dlg.result)
+-                if os.path.isdir(op) and not os.path.exists(np): shutil.move(op, np)
+-            info["folder"] = dlg.result; self.save_settings(); self.log_message(f"Folder changed to: {dlg.result}", "green"); self.update_ui_selection()
+-
++            folder = valid_folder(self.custom_uis[name].get('folder', name))
++            path = contained_path(Path(self.zeal_dir.get()) / 'uifiles', folder)
++            return path.is_dir() and any(path.iterdir())
++        except (ValueError, OSError): return False
++
++    @exclusive_operation
++    def install_custom_ui(self, name):
++        self._require_game_directory()
++        if name not in self.custom_uis: return
++        info = self.custom_uis[name]
++        valid_folder(info.get('folder', name))
++        tag = None
++        if info['type'] == 'github':
++            release = fetch_release(requests, info['repo'])
++            asset = select_asset(release, ('.zip', '.7z'))
++            tag = release['tag_name']
++        else:
++            url = info['url']
++            path = urlparse(url).path.lower()
++            ext = '.7z' if path.endswith('.7z') or info['type'] == 'direct_7z' else '.zip'
++            asset = {'name': 'custom' + ext, 'browser_download_url': url}
++        with tempfile.TemporaryDirectory(prefix='quarmplus-custom-ui-') as temp:
++            archive = self._download_asset(asset, temp)
++            folders = self._install_ui_archive(archive, name, Path(temp), custom=True)
++        self.ui_versions[name] = {'raw': tag or 'manual', 'normalized': self.normalize_version(tag or 'manual'), 'folders': folders}
++        if self.save_settings(): self.log_message(f'Installed {name}', 'green')
++        self.update_ui_selection(); self.update_progress(100)
++
++    @exclusive_operation
++    def edit_custom_ui_path(self, name):
++        if name not in self.custom_uis: return
++        info = self.custom_uis[name]; old = valid_folder(info.get('folder', name))
++        dialog = EditUIPathDialog(self, name, old); self.wait_window(dialog)
++        if not dialog.result or dialog.result == old: return
++        new = valid_folder(dialog.result)
++        folder = self._require_game_directory() / 'uifiles'
++        source = contained_path(folder, old); target = contained_path(folder, new)
++        if target.exists(): raise ValueError('That UI destination already exists; nothing was changed.')
++        moved = source.is_dir()
++        if moved: source.rename(target)
++        info['folder'] = new
++        if not self.save_settings():
++            info['folder'] = old
++            if moved: target.rename(source)
++            return
++        self.log_message('UI folder changed to ' + new, 'green')
++        self.update_ui_selection()
++
++    @exclusive_operation
+     def remove_custom_ui(self, cn):
+         self.custom_uis.pop(cn, None); self.ui_versions.pop(cn, None); self.save_settings(); self.log_message(f"Removed: {cn}", "yellow"); self.update_ui_selection()
+ 
+@@ -1012,147 +1067,158 @@
+         existing = {d.lower() for d in os.listdir(uifiles) if os.path.isdir(os.path.join(uifiles, d))}
+         return any(name.lower() in existing for name in self.INCOMPATIBLE_UIS)
+ 
++    @exclusive_operation
+     def remove_incompatible_uis(self):
+-        """Delete known incompatible UI folders from uifiles/."""
+-        zd = self.zeal_dir.get()
+-        if not zd: self.log_message("Set Zeal directory.", "red"); return
+-        uifiles = os.path.join(zd, "uifiles")
+-        if not os.path.isdir(uifiles): self.log_message("No uifiles folder found.", "yellow"); return
+-        # Build a case-insensitive lookup of what's on disk
+-        on_disk = {d.lower(): d for d in os.listdir(uifiles) if os.path.isdir(os.path.join(uifiles, d))}
+-        removed = []
+-        for name in self.INCOMPATIBLE_UIS:
+-            actual = on_disk.get(name.lower())
+-            if actual:
+-                target = os.path.join(uifiles, actual)
+-                try:
+-                    shutil.rmtree(target)
+-                    removed.append(actual)
+-                except Exception as e:
+-                    self.log_message(f"Could not remove {actual}: {e}", "red")
+-        if removed:
+-            self.log_message(f"Removed {len(removed)} incompatible UI(s): {', '.join(removed)}", "green")
+-            self.after(5000, lambda: self.log_message("Ready to play!", "green"))
+-        else:
+-            self.log_message("No incompatible UIs found.", "green")
++        game = self._require_game_directory()
++        folder = game / 'uifiles'
++        if not folder.is_dir(): return
++        existing = {p.name.lower(): p for p in folder.iterdir() if p.is_dir()}
++        targets = [existing[name.lower()] for name in self.INCOMPATIBLE_UIS if name.lower() in existing]
++        if not targets:
++            self.log_message('No known incompatible UIs found.', 'green'); return
++        backup = game / ('QuarmPlus-UI-Backup-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
++        backup.mkdir()
++        for target in targets: target.rename(backup / target.name)
++        self.log_message('Incompatible UIs moved out of uifiles. Recovery copies: ' + str(backup), 'green')
+         self.update_ui_selection()
+-    def get_cached_version(self, ck, fn):
+-        if ck in self.version_cache:
+-            v, t = self.version_cache[ck]
+-            if time.time() - t < CACHE_DURATION: return v
++    def get_cached_version(self, key, fetch):
++        if key in self.version_cache:
++            value, when = self.version_cache[key]
++            if time.time() - when < CACHE_DURATION: return value
+         try:
+-            v = fn()
+-            if v: self.version_cache[ck] = (v, time.time())
+-            return v
+-        except Exception: return {"full": [], "beta": []} if ck == "zeal_versions" else []
++            value = fetch()
++            self.version_cache[key] = (value, time.time())
++            return value
++        except Exception as e:
++            if not hasattr(self, 'check_errors'): self.check_errors = []
++            self.check_errors.append(str(e))
++            self.log_message(str(e), 'yellow')
++            return {'full': [], 'beta': []} if key == 'zeal_versions' else []
+ 
+     def fetch_versions(self, repo):
+-        for a in range(3):
+-            try:
+-                r = requests.get(f"https://api.github.com/repos/{repo}/releases", timeout=5)
+-                if r.status_code == 200:
+-                    rl = r.json(); st = [x['tag_name'] for x in rl if not x.get('prerelease') and not any(t in x['tag_name'].lower() for t in ('beta', 'alpha', 'rc'))]
+-                    return {"full": st, "beta": []} if repo == "CoastalRedwood/Zeal" else st
+-                return {"full": [], "beta": []} if repo == "CoastalRedwood/Zeal" else []
+-            except Exception:
+-                if a == 2: return {"full": [], "beta": []} if repo == "CoastalRedwood/Zeal" else []
+-            time.sleep(2 ** a)
+-        return {"full": [], "beta": []} if repo == "CoastalRedwood/Zeal" else []
+-
+-    def normalize_version(self, vs):
+-        if not isinstance(vs, str) or not vs or vs in ("Unknown", "Loading...", "Latest"): return "0.0.0"
+-        p = re.sub(r'[^0-9.]', '', vs.split('-')[0].lstrip('v')).split('.')
+-        while len(p) < 3: p.append('0')
+-        return '.'.join(p[:3])
++        response = requests.get(f'https://api.github.com/repos/{repo}/releases', timeout=(10, 30))
++        if response.status_code != 200:
++            raise RuntimeError(f'GitHub release check for {repo} failed: HTTP {response.status_code}')
++        data = response.json()
++        if not isinstance(data, list): raise ValueError('Invalid GitHub release list.')
++        tags = [r['tag_name'] for r in data if not r.get('prerelease') and not r.get('draft') and r.get('tag_name') and not any(x in r['tag_name'].lower() for x in ('alpha', 'beta', '-rc'))]
++        return {'full': tags, 'beta': []} if repo == 'CoastalRedwood/Zeal' else tags
++
++    def normalize_version(self, text):
++        return normalized_version(text)
+ 
+     # -- Download --
+     def download_with_retry(self, url, path, retries=3):
+-        for a in range(retries):
++        if urlparse(url).scheme.lower() != 'https':
++            self.log_message('Download rejected: an HTTPS URL is required.', 'red'); return False
++        for attempt in range(retries):
+             try:
+-                self.log_message(f"Downloading ({a+1}/{retries})..."); self.update_progress(0)
+-                r = requests.get(url, stream=True, timeout=30, allow_redirects=True)
+-                if r.status_code != 200: raise requests.exceptions.RequestException(f"HTTP {r.status_code}")
+-                total = int(r.headers.get('content-length', 0)); dl = 0
+-                with open(path, 'wb') as f:
+-                    for ch in r.iter_content(8192):
+-                        if ch: f.write(ch); dl += len(ch)
+-                        if total: self.update_progress(dl / total * 100)
++                self.log_message(f'Downloading ({attempt + 1}/{retries})...')
++                with requests.get(url, stream=True, timeout=(10, 30), allow_redirects=True) as response:
++                    if response.status_code != 200: raise RuntimeError(f'HTTP {response.status_code}')
++                    if urlparse(response.url).scheme.lower() != 'https': raise RuntimeError('Download redirected to an insecure URL.')
++                    total = int(response.headers.get('content-length', 0))
++                    limit = 1024 ** 3
++                    if total > limit: raise RuntimeError('Archive download exceeds the 1 GiB limit.')
++                    downloaded = 0
++                    with open(path, 'wb') as output:
++                        for chunk in response.iter_content(65536):
++                            if chunk:
++                                downloaded += len(chunk)
++                                if downloaded > limit: raise RuntimeError('Archive download exceeds the 1 GiB limit.')
++                                output.write(chunk)
++                                if total: self.update_progress(downloaded / total * 100)
++                    if total and downloaded != total: raise RuntimeError('Incomplete download.')
++                    if not downloaded: raise RuntimeError('Downloaded file is empty.')
+                 return True
+-            except Exception as e:
+-                self.log_message(f"Attempt {a+1} failed: {e}", "red")
+-                if a == retries - 1: return False
+-                time.sleep(2 ** a)
++            except Exception as error:
++                self.log_message(f'Download attempt {attempt + 1} failed: {error}', 'red')
++                Path(path).unlink(missing_ok=True)
++                if attempt + 1 == retries: return False
++                time.sleep(min(2 ** attempt, 4))
+         return False
+ 
+-    def preserve_custom_tga_files(self, zd):
+-        pf = {}; td = os.path.join(zd, "uifiles")
+-        if os.path.exists(td):
+-            for rt, _, fs in os.walk(td):
+-                for f in fs:
+-                    if f.lower().endswith('.tga'):
+-                        fp = os.path.join(rt, f); rp = os.path.relpath(fp, td); tp = os.path.join(zd, f"temp_tga_{rp.replace(os.sep, '_')}")
+-                        shutil.move(fp, tp); pf[rp] = tp
+-        return pf
+-
+-    def restore_custom_tga_files(self, zd, pf):
+-        td = os.path.join(zd, "uifiles"); os.makedirs(td, exist_ok=True)
+-        for rp, tp in pf.items(): dp = os.path.join(td, rp); os.makedirs(os.path.dirname(dp), exist_ok=True); shutil.move(tp, dp)
+-
+-    def check_and_update(self, app, ver, repo, idir):
+-        self.update_progress(0)
++    def check_and_update(self, app, selected, repo, folder):
++        self.last_update_error = ''
+         try:
+-            url = f"https://api.github.com/repos/{repo}/releases/{'latest' if ver == 'Latest' else f'tags/{ver}'}"
+-            r = requests.get(url, timeout=5)
+-            if r.status_code != 200: self.log_message(f"Fetch failed: {r.status_code}", "red"); return False
+-            rel = r.json()
+-            if not rel.get('assets'): self.log_message("No assets.", "red"); return False
+-            dp = os.path.join(idir, f"{app.lower()}_{ver}.zip")
+-            if not self.download_with_retry(rel['assets'][0]['browser_download_url'], dp): return False
+-            self.log_message(f"Extracting {app}...")
+-            pui = {}; ptga = {}
+-            if app == "Zeal":
+-                ud = os.path.join(idir, "uifiles")
+-                if os.path.exists(ud):
+-                    for i in os.listdir(ud):
+-                        ip = os.path.join(ud, i)
+-                        if os.path.isdir(ip) and i != "zeal": tp = os.path.join(idir, f"temp_ui_{i}"); shutil.move(ip, tp); pui[i] = tp
+-                ptga = self.preserve_custom_tga_files(idir)
+-            tmp = os.path.join(idir, f"tmp_{app}_{ver}"); os.makedirs(tmp, exist_ok=True)
+-            try:
+-                with zipfile.ZipFile(dp, 'r') as z: z.extractall(tmp)
+-            except zipfile.BadZipFile as e: self.log_message(f"Bad ZIP: {e}", "red"); shutil.rmtree(tmp, True); os.remove(dp); return False
+-            items = os.listdir(tmp)
+-            if len(items) == 1 and os.path.isdir(os.path.join(tmp, items[0])):
+-                sd = os.path.join(tmp, items[0])
+-                for i in os.listdir(sd):
+-                    s, d = os.path.join(sd, i), os.path.join(idir, i)
+-                    if os.path.exists(d): shutil.rmtree(d) if os.path.isdir(d) else os.remove(d)
+-                    shutil.move(s, d)
+-            else:
+-                for i in items:
+-                    s, d = os.path.join(tmp, i), os.path.join(idir, i)
+-                    if os.path.exists(d): shutil.rmtree(d) if os.path.isdir(d) else os.remove(d)
+-                    shutil.move(s, d)
+-            shutil.rmtree(tmp, True); os.remove(dp)
+-            if app == "Zeal":
+-                ud = os.path.join(idir, "uifiles"); os.makedirs(ud, exist_ok=True)
+-                for n, tp in pui.items():
+-                    dp2 = os.path.join(ud, n)
+-                    if os.path.exists(dp2): shutil.rmtree(dp2)
+-                    shutil.move(tp, dp2)
+-                self.restore_custom_tga_files(idir, ptga)
+-                if any(not os.path.exists(os.path.join(idir, f)) for f in ["eqgame.exe", "Zeal.asi"]): self.log_message("Missing files.", "red"); return False
+-            self.update_progress(100); return True
+-        except Exception as e: self.log_message(f"Error: {e}", "red"); return False
++            if app == 'Zeal': self._require_game_directory()
++            release = fetch_release(requests, repo, selected)
++            asset = select_zip_asset(release)
++            with tempfile.TemporaryDirectory(prefix='quarmplus-download-') as temp:
++                archive = self._download_asset(asset, temp)
++                install_release_zip(archive, folder, app)
++            self.last_installed_tag = release['tag_name']
++            return True
++        except Exception as e:
++            self.last_update_error = str(e)
++            self.log_message(f'{app} update error: {e}', 'red')
++            return False
++
++    def _require_game_directory(self):
++        folder = Path(self.zeal_dir.get())
++        if not self.zeal_dir.get() or not (folder / 'eqgame.exe').is_file():
++            raise ValueError('Select the EverQuest folder containing eqgame.exe.')
++        return folder.resolve()
++
++    def _download_asset(self, asset, directory):
++        url = asset['browser_download_url']
++        if not url.startswith('https://'): raise ValueError('Downloads require an HTTPS URL.')
++        ext = '.7z' if asset['name'].lower().endswith('.7z') else '.zip'
++        path = Path(directory) / ('download' + ext)
++        if not self.download_with_retry(url, str(path)):
++            raise RuntimeError('Download failed after retries. See the persistent log for details.')
++        return path
++
++    def _install_ui_archive(self, archive, name, temporary, custom=False):
++        game = self._require_game_directory()
++        raw = extract_archive(archive, temporary / 'stage')
++        root = raw
++        if (root / 'uifiles').is_dir():
++            root = root / 'uifiles'
++        if not any(p.suffix.lower() == '.xml' for p in root.rglob('*') if p.is_file()):
++            raise ValueError('UI archive contains no XML files.')
++        if custom:
++            direct_xml = any(p.is_file() and p.suffix.lower() == '.xml' for p in root.iterdir())
++            ui_roots = [p for p in root.iterdir() if p.is_dir()
++                        and any(f.is_file() and f.suffix.lower() == '.xml' for f in p.rglob('*'))]
++            if not direct_xml and len(ui_roots) != 1:
++                raise ValueError('Custom UI package must contain one identifiable UI folder.')
++            payload = root if direct_xml else ui_roots[0]
++            # Peel packaging-only wrappers, keeping texture/font siblings inside the UI.
++            while not any(p.is_file() and p.suffix.lower() == '.xml' for p in payload.iterdir()):
++                children = list(payload.iterdir())
++                if len(children) != 1 or not children[0].is_dir():
++                    raise ValueError('Ambiguous nested custom UI package layout.')
++                payload = children[0]
++            folder = valid_folder(self.custom_uis[name].get('folder', name))
++            folders = [folder]
++            plan = file_map(payload, Path('uifiles') / folder)
++        elif any(p.is_file() and p.suffix.lower() == '.xml' for p in root.iterdir()):
++            folder = valid_folder(name)
++            folders = [folder]
++            plan = file_map(root, Path('uifiles') / folder)
++        else:
++            folders = [valid_folder(p.name) for p in root.iterdir() if p.is_dir()
++                       and any(f.is_file() and f.suffix.lower() == '.xml' for f in p.rglob('*'))]
++            if not folders: raise ValueError('UI archive contains no folders.')
++            plan = file_map(root, Path('uifiles'))
++        config = game / 'eqclient.ini'
++        if config.exists():
++            staged = temporary / 'updated-eqclient.ini'
++            staged.write_bytes(ini_bytes(config, {}, [('Options', 'EQOptionsWindow')]))
++            plan[Path('eqclient.ini')] = staged
++        install_files(game, plan)
++        return folders
+ 
+     # -- State --
+-    def is_ui_installed(self, name, zd):
+-        if not zd: return False
+-        bp = os.path.join(zd, "uifiles")
+-        for v in {"NillipussUI_1080p": ["Nillipuss UI 1080p", "NillipussUI_1080p"], "NillipussUI_1440p": ["Nillipuss UI 1440p", "NillipussUI_1440p"]}.get(name, [name]):
+-            p = os.path.join(bp, v)
+-            if os.path.isdir(p) and os.listdir(p): return True
+-        return False
++    def is_ui_installed(self, name, folder):
++        if not folder: return False
++        stored = self.ui_versions.get(name, {}).get('folders', [])
++        names = stored or {'NillipussUI_1080p': ['Nillipuss UI 1080p', 'NillipussUI_1080p'], 'NillipussUI_1440p': ['Nillipuss UI 1440p', 'NillipussUI_1440p']}.get(name, [name])
++        try:
++            paths = [contained_path(Path(folder) / 'uifiles', valid_folder(n)) for n in names]
++            return bool(paths) and all(p.is_dir() and any(p.iterdir()) for p in paths) if stored else any(p.is_dir() and any(p.iterdir()) for p in paths)
++        except (OSError, ValueError): return False
+ 
+     def is_zeal_installed(self):
+         zd = self.zeal_dir.get(); return bool(zd) and all(os.path.exists(os.path.join(zd, f)) for f in ["zeal.asi", "eqgame.exe"])
+@@ -1167,65 +1233,32 @@
+     def is_pqcompanion_installed(self):
+         d = self.pqcompanion_dir.get(); return bool(d) and os.path.exists(os.path.join(d, "PQ Companion.exe"))
+ 
+-    def delete_equi_options_window(self, zd):
+-        p = os.path.join(zd, "eqclient.ini")
+-        if os.path.exists(p):
+-            c = configparser.ConfigParser(); c.optionxform = str; c.read(p)
+-            if c.has_option('Options', 'EQOptionsWindow'): c.remove_option('Options', 'EQOptionsWindow')
+-            with open(p, 'w') as f: c.write(f)
++    def delete_equi_options_window(self, folder):
++        update_ini(Path(folder) / 'eqclient.ini', {}, [('Options', 'EQOptionsWindow')])
+ 
+     # -- Utilities --
++    @exclusive_operation
+     def open_advanced_configurator(self):
+-        zd = self.zeal_dir.get()
+-        if not zd: self.log_message("Set Zeal directory.", "red"); return
+-        AdvancedConfiguratorWindow(self, zd)
+-
++        folder = self._require_game_directory()
++        try: AdvancedConfiguratorWindow(self, str(folder))
++        except Exception as error: self.log_message(f'Cannot open configurator: {error}', 'red')
++
++    @exclusive_operation
+     def apply_wasd_shortcuts(self):
+-        zd = self.zeal_dir.get()
+-        if not zd: self.log_message("Set Zeal directory.", "red"); return
+-        ep = os.path.join(zd, 'eqclient.ini'); ch = []
+-        self.update_progress(0)
+-        try:
+-            c = configparser.ConfigParser(); c.optionxform = str
+-            if os.path.exists(ep): c.read(ep)
+-            if not c.has_section('KeyMaps'): c.add_section('KeyMaps')
+-            for k, v in {'KEYMAP_FORWARD': 'w', 'KEYMAP_BACK': 's', 'KEYMAP_RIGHT': 'd', 'KEYMAP_LEFT': 'a', 'KEYMAP_AUTOPRIM': 'q', 'KEYMAP_DUCK': 'l', 'KEYMAP_AUTORUN': '\\', 'KEYMAP_CycleTargetNPC': 'TAB', 'KEYMAP_CycleTargetPC': 'F1', 'KEYMAP_CycleTargetFriendly': 'F2', 'KEYMAP_TARGETME': 'F3', 'KEYMAP_SIT_STAND': 'x', 'KEYMAP_JUMP': 'SPACE'}.items():
+-                if not c.has_option('KeyMaps', k) or c.get('KeyMaps', k) != v: c.set('KeyMaps', k, v); ch.append(f"{k}={v}")
+-            if ch:
+-                with open(ep, 'w') as f: c.write(f)
+-                self.log_message(f"WASD shortcuts applied ({len(ch)} keys updated).", "green")
+-            else: self.log_message("WASD shortcuts already applied.", "green")
+-            self.after(4000, lambda: self.log_message("Ready to play!", "green"))
+-        except Exception as e: self.log_message(str(e), "red")
+-        finally: self.update_progress(100)
+-
++        folder = self._require_game_directory()
++        values = {'KEYMAP_FORWARD': 'w', 'KEYMAP_BACK': 's', 'KEYMAP_RIGHT': 'd', 'KEYMAP_LEFT': 'a', 'KEYMAP_AUTOPRIM': 'q', 'KEYMAP_DUCK': 'l', 'KEYMAP_AUTORUN': '\\', 'KEYMAP_CycleTargetNPC': 'TAB', 'KEYMAP_CycleTargetPC': 'F1', 'KEYMAP_TARGETME': 'F3', 'KEYMAP_TARGETPC': 'F2', 'KEYMAP_SIT_STAND': 'x', 'KEYMAP_JUMP': 'SPACE'}
++        update_ini(folder / 'eqclient.ini', {('KeyMaps', k): v for k, v in values.items()})
++        self.log_message('WASD shortcuts applied; previous file retained as eqclient.ini.bak.', 'green')
++
++    @exclusive_operation
+     def optimize_settings(self):
+-        zd = self.zeal_dir.get()
+-        if not zd: self.log_message("Set Zeal directory.", "red"); return
+-        self.update_progress(0)
+-        try:
+-            ep = os.path.join(zd, 'eqclient.ini'); c = configparser.ConfigParser(); c.optionxform = str
+-            if os.path.exists(ep): c.read(ep)
+-            for s in ['VideoMode', 'Defaults', 'Options']:
+-                if not c.has_section(s): c.add_section(s)
+-            if not c.has_section('EqwGeneral'): c.add_section('EqwGeneral')
+-            c.set('EqwGeneral', 'EnableGammaRamp', 'TRUE')
+-            for k, v in [('Width', str(self.winfo_screenwidth())), ('Height', str(self.winfo_screenheight())), ('BitsPerPixel', '32'), ('RefreshRate', '60')]: c.set('VideoMode', k, v)
+-            for k, v in [('NewUI', 'TRUE'), ('OldUI', 'FALSE'), ('TextureCache', 'FALSE'), ('WindowedMode', 'FALSE')]: c.set('Defaults', k, v)
+-            for k, v in [('MaxFPS', '144'), ('MaxBGFPS', '60'), ('NoFPSLimiter', 'FALSE')]: c.set('Options', k, v)
+-            with open(ep, 'w') as f: c.write(f)
+-            if self.is_zeal_installed():
+-                zp = os.path.join(zd, 'Zeal.ini'); zc = configparser.ConfigParser(); zc.optionxform = str
+-                if os.path.exists(zp): zc.read(zp)
+-                if not zc.has_section('Zeal'): zc.add_section('Zeal')
+-                for k, v in {'PipeDelay': '100', 'TooltipTime': '500', 'alt_all_containers': 'FALSE', 'NetstatVisibilityState': 'TRUE', 'MapEnabled': 'TRUE', 'MapInteractiveEnabled': 'TRUE', 'MapExternalEnabled': 'FALSE', 'MapDefaultToAutofade': 'FALSE', 'MapExternalLeftOffset': '16', 'MapExternalTopOffset': '16', 'MapExternalWidth': '640', 'MapExternalHeight': '640', 'MapZoomDefaultIndex': '0', 'MapShowRaid': 'TRUE', 'MapShowGrid': 'FALSE', 'MapGridPitch': '1000', 'MapNameLength': '5', 'MapDataMode': '0', 'MapBackgroundState': '0', 'MapBackgroundAlpha': '0.500000', 'MapFadedZLevelAlpha': '0.200000', 'MapAlignment': '0', 'MapLabelsMode': '1', 'MapShowGroupMode': '1', 'MapPositionSize': '0.009999', 'MapMarkerSize': '0.019999', 'MapFontFilename': 'default', 'SelfClickThru': 'FALSE', 'Recasttimers': 'TRUE', 'ChatTimestamps': '2', 'BrownSkeletons': 'TRUE', 'ClassicMusic': 'TRUE', 'Fov': '55.000000', 'MapShowPlayerHeadings': 'TRUE', 'MapAddLocText': 'TRUE', 'NameplateColors': 'FALSE', 'NameplateConColors': 'TRUE', 'NameplateTargetMarker': 'TRUE', 'NameplateTargetHealth': 'TRUE', 'NameplateAttackOnly': 'TRUE', 'NamePlateDropShadow': 'TRUE', 'NameplateHealthBars': 'TRUE', 'NameplateManaBars': 'TRUE', 'NameplateStaminaBars': 'FALSE', 'NamePlateZealFonts': 'TRUE'}.items(): zc.set('Zeal', k, v)
+-                if not zc.has_section('CharacterSelect'): zc.add_section('CharacterSelect')
+-                zc.set('CharacterSelect', 'ZoneIndex', '54')
+-                with open(zp, 'w') as f: zc.write(f)
+-                self.log_message("EQ + Zeal optimized", "green")
+-            else: self.log_message("EQ optimized. Install Zeal for full.", "green")
+-        except Exception as e: self.log_message(str(e), "red")
+-        finally: self.update_progress(100)
++        folder = self._require_game_directory()
++        changes = {('VideoMode', 'Width'): str(self.winfo_screenwidth()), ('VideoMode', 'Height'): str(self.winfo_screenheight()),
++            ('VideoMode', 'BitsPerPixel'): '32', ('VideoMode', 'RefreshRate'): '60',
++            ('Defaults', 'NewUI'): 'TRUE', ('Defaults', 'OldUI'): 'FALSE', ('Defaults', 'TextureCache'): 'FALSE',
++            ('Options', 'MaxFPS'): '144', ('Options', 'MaxBGFPS'): '60', ('Options', 'NoFPSLimiter'): 'FALSE'}
++        update_ini(folder / 'eqclient.ini', changes)
++        self.log_message('Video/FPS preset applied. Zeal map, raid, fonts, and nameplate preferences were preserved.', 'green')
+ 
+ 
+ if __name__ == "__main__":

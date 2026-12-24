@@ -1,0 +1,9 @@
+{
+  "platform": "Linux x86_64",
+  "python": "3.14.6",
+  "pyinstaller": "6.22.3",
+  "onefile": true,
+  "startup_self_test_exit_code": 0,
+  "windows_tested": false,
+  "notes": "Linux smoke build explicitly included the standalone Python Tcl shared libraries; native Windows build is still required."
+}

@@ -1,0 +1,158 @@
+[
+  {
+    "name": "altgraph",
+    "version": "0.17.5",
+    "compatible_windows_wheels": [
+      "altgraph-0.17.5-py2.py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "backports-zstd",
+    "version": "1.8.1",
+    "compatible_windows_wheels": [
+      "backports_zstd-1.8.1-cp312-cp312-win_amd64.whl"
+    ]
+  },
+  {
+    "name": "brotli",
+    "version": "1.2.1",
+    "compatible_windows_wheels": [
+      "brotli-1.2.1-cp312-cp312-win_amd64.whl"
+    ]
+  },
+  {
+    "name": "certifi",
+    "version": "2026.11.20",
+    "compatible_windows_wheels": [
+      "certifi-2026.11.20-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "charset-normalizer",
+    "version": "3.5.3",
+    "compatible_windows_wheels": [
+      "charset_normalizer-3.5.3-cp312-cp312-win_amd64.whl",
+      "charset_normalizer-3.5.3-cp37-abi3-win_amd64.whl",
+      "charset_normalizer-3.5.3-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "idna",
+    "version": "3.20",
+    "compatible_windows_wheels": [
+      "idna-3.20-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "inflate64",
+    "version": "1.0.4",
+    "compatible_windows_wheels": [
+      "inflate64-1.0.4-cp312-cp312-win_amd64.whl"
+    ]
+  },
+  {
+    "name": "multivolumefile",
+    "version": "0.2.3",
+    "compatible_windows_wheels": [
+      "multivolumefile-0.2.3-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "packaging",
+    "version": "26.4",
+    "compatible_windows_wheels": [
+      "packaging-26.4-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "pefile",
+    "version": "2024.8.26",
+    "compatible_windows_wheels": [
+      "pefile-2024.8.26-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "psutil",
+    "version": "7.2.2",
+    "compatible_windows_wheels": [
+      "psutil-7.2.2-cp37-abi3-win_amd64.whl"
+    ]
+  },
+  {
+    "name": "py7zr",
+    "version": "1.1.4",
+    "compatible_windows_wheels": [
+      "py7zr-1.1.4-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "pybcj",
+    "version": "1.0.8",
+    "compatible_windows_wheels": [
+      "pybcj-1.0.8-cp312-cp312-win_amd64.whl"
+    ]
+  },
+  {
+    "name": "pycryptodomex",
+    "version": "3.24.2",
+    "compatible_windows_wheels": [
+      "pycryptodomex-3.24.2-cp37-abi3-win_amd64.whl"
+    ]
+  },
+  {
+    "name": "pyinstaller",
+    "version": "6.22.3",
+    "compatible_windows_wheels": [
+      "pyinstaller-6.22.3-py3-none-win_amd64.whl"
+    ]
+  },
+  {
+    "name": "pyinstaller-hooks-contrib",
+    "version": "2026.10",
+    "compatible_windows_wheels": [
+      "pyinstaller_hooks_contrib-2026.10-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "pyppmd",
+    "version": "1.3.1",
+    "compatible_windows_wheels": [
+      "pyppmd-1.3.1-cp312-cp312-win_amd64.whl"
+    ]
+  },
+  {
+    "name": "pywin32-ctypes",
+    "version": "0.2.3",
+    "compatible_windows_wheels": [
+      "pywin32_ctypes-0.2.3-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "requests",
+    "version": "2.34.2",
+    "compatible_windows_wheels": [
+      "requests-2.34.2-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "setuptools",
+    "version": "84.2.1",
+    "compatible_windows_wheels": [
+      "setuptools-84.2.1-py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "texttable",
+    "version": "1.7.3",
+    "compatible_windows_wheels": [
+      "texttable-1.7.3-py2.py3-none-any.whl"
+    ]
+  },
+  {
+    "name": "urllib3",
+    "version": "2.8.0",
+    "compatible_windows_wheels": [
+      "urllib3-2.8.0-py3-none-any.whl"
+    ]
+  }
+]

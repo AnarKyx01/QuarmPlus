@@ -1,0 +1,13 @@
+{
+  "official_release": "v1.5.2",
+  "official_archive": "https://github.com/CoastalRedwood/Zeal/releases/download/v1.5.2/zeal_v1.5.2_6d163b2.zip",
+  "old_record": "1.4.8",
+  "detected_record": {
+    "raw": "v1.5.2",
+    "normalized": "1.5.2",
+    "binary_sha256": "35f18128209c08f1c85ba5856717c303d981518da718c3b451867d091a3128a8",
+    "detection": "binary_sha256"
+  },
+  "source_windows_resource_version": "1.0.0.1",
+  "no_binary_executed": true
+}

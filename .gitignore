@@ -1,0 +1,23 @@
+# Build output and Python caches
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+build/
+dist/
+*.spec
+*.exe
+*.zip
+# Local launcher state and recovery files
+qp_settings.json*
+qp_settins.json*
+settings.json*
+*.log
+*.log.*
+logs/
+*.bak
+*.invalid-*
+
+# Locally cached/generated Zeal fingerprints (publish JSON as a release asset)
+zeal-beta-cache.json*
+zeal-builds.json
